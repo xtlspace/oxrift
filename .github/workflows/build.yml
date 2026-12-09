@@ -26,6 +26,11 @@ jobs:
             target: x86_64-unknown-linux-gnu
             binary: oxrift
             asset: oxrift-linux-amd64
+          - platform: linux-amd64-musl
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
+            binary: oxrift
+            asset: oxrift-linux-amd64-musl
           - platform: linux-arm64
             runner: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
@@ -42,6 +47,7 @@ jobs:
     env:
       CARGO_PROFILE_RELEASE_STRIP: debuginfo
       AWS_LC_SYS_PREBUILT_NASM: '1'
+      CC_x86_64_unknown_linux_musl: musl-gcc
       TARGET: ${{ matrix.target }}
       BINARY: ${{ matrix.binary }}
       ASSET: ${{ matrix.asset }}
@@ -52,6 +58,11 @@ jobs:
           persist-credentials: false
       - name: Set up Rust
         run: rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET"
+      - name: Install musl toolchain
+        if: endsWith(matrix.target, '-musl')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
       - name: Compile
         run: cargo +"$RUST_VERSION" build --locked --release --package oxrift --target "$TARGET"
       - name: Verify binary
@@ -66,12 +77,21 @@ jobs:
           printf 'schema_version: 2\n' > smoke.yaml
           "$binary" check --config smoke.yaml
           bash -n scripts/install.sh
+      - name: Verify static musl binary
+        if: endsWith(matrix.target, '-musl')
+        run: |
+          binary="target/$TARGET/release/$BINARY"
+          file "$binary"
+          if file "$binary" | grep -q 'dynamically linked'; then
+            echo 'expected a statically linked musl binary' >&2
+            exit 1
+          fi
       - name: Prepare release assets
         run: |
           mkdir -p dist
           cp "target/$TARGET/release/$BINARY" "dist/$ASSET"
       - name: Verify systemd installer
-        if: runner.os == 'Linux' && github.event_name != 'pull_request'
+        if: runner.os == 'Linux' && github.event_name != 'pull_request' && !endsWith(matrix.target, '-musl')
         run: |
           version=$("target/$TARGET/release/$BINARY" --version)
           tag="v${version#oxrift }"
@@ -126,7 +146,7 @@ jobs:
         run: |
           mkdir -p dist
           RUSTUP_TOOLCHAIN="$RUST_VERSION" python scripts/collect_licenses.py "$RUST_VERSION" dist/licenses \
-            x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc
+            x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-gnu x86_64-pc-windows-msvc
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: licenses
