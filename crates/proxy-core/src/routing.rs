@@ -1,8 +1,19 @@
 pub mod geodata;
+mod ingress;
+mod udp_ingress;
+pub use udp_ingress::{UdpPackets, UdpTunnel};
 pub(crate) mod matcher;
 pub mod rule_sets;
+pub mod sniff;
+pub use ingress::{TcpIngress, TcpPlan};
 
-use std::{collections::BTreeMap, net::SocketAddr, path::Path, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    net::{IpAddr, SocketAddr},
+    path::Path,
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::future::BoxFuture;
@@ -15,6 +26,7 @@ use uuid::Uuid;
 use crate::{
     Stream,
     dns::{NodeResolver, ProxyDial, Resolver},
+    network::source::{Policy, Source},
     protocol::{
         Destination, address::connect_udp_address, anytls, datagram::DatagramLink, mieru, mux,
         quic, shadowsocks, socks5, trojan, uot, vless, vmess, xudp,
@@ -22,26 +34,48 @@ use crate::{
     transport::Egress,
 };
 
-use self::{geodata::GeoData, matcher::CompiledRouting, rule_sets::RuleSets};
+use self::{
+    geodata::GeoData,
+    matcher::CompiledRouting,
+    rule_sets::RuleSets,
+    sniff::{Sniffed, Sniffer},
+};
 
 pub struct Router {
     routes: Option<CompiledRouting>,
-    outbounds: BTreeMap<String, Arc<RouteOutbound>>,
+    sniffer: Option<Sniffer>,
+    outbounds: BTreeMap<String, Arc<ConfiguredOutbound>>,
+    needs_origin: bool,
     resolver: Resolver,
+}
+
+#[derive(Clone, Copy)]
+struct RouteTarget<'a> {
+    original: &'a Destination,
+    destination: &'a Destination,
+    ipv4: Option<bool>,
+    sniffed: Option<&'a Sniffed>,
 }
 
 #[derive(Default)]
 struct Selection<'a> {
     name: Option<&'a Arc<str>>,
-    outbound: Option<&'a Arc<RouteOutbound>>,
+    outbound: Option<&'a Arc<ConfiguredOutbound>>,
     addresses: Vec<SocketAddr>,
 }
 
 pub struct UdpRoute {
     name: Option<Arc<str>>,
-    outbound: Option<Arc<RouteOutbound>>,
+    outbound: Option<Arc<ConfiguredOutbound>>,
+    source: Source,
     direct_match: Option<SocketAddr>,
     ipv4: Option<bool>,
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub struct UdpSourceKey {
+    policy: Option<Arc<Policy>>,
+    dynamic_address: Source,
 }
 
 impl UdpRoute {
@@ -49,8 +83,28 @@ impl UdpRoute {
         self.name.as_deref()
     }
 
-    pub fn is_direct(&self) -> bool {
-        matches!(self.outbound.as_deref(), None | Some(RouteOutbound::Direct))
+    pub fn uses_shared_direct_socket(&self) -> bool {
+        self.source == Source::default()
+            && matches!(
+                self.outbound.as_deref().map(|outbound| &outbound.protocol),
+                None | Some(RouteOutbound::Direct)
+            )
+    }
+
+    pub fn source_key(&self) -> UdpSourceKey {
+        let policy = self
+            .outbound
+            .as_ref()
+            .and_then(|outbound| outbound.policy.clone());
+        // Reattaching XUDP to the same address pool keeps the association's chosen IP.
+        let dynamic_address = match policy.as_deref() {
+            Some(Policy::Origin | Policy::SourceIp) => self.source,
+            _ => Source::default(),
+        };
+        UdpSourceKey {
+            policy,
+            dynamic_address,
+        }
     }
 
     pub fn matched_direct_address(&self) -> Option<SocketAddr> {
@@ -62,10 +116,32 @@ impl UdpRoute {
         resolver: &Resolver,
         target: &Destination,
     ) -> Result<SocketAddr> {
-        match self.direct_match {
-            Some(address) => Ok(address),
-            None => resolver.udp_address_family(target, self.ipv4).await,
-        }
+        self.source
+            .scope(async {
+                match self.direct_match {
+                    Some(address) => Ok(address),
+                    None => resolver.udp_address_family(target, self.ipv4).await,
+                }
+            })
+            .await
+    }
+}
+
+struct ConfiguredOutbound {
+    protocol: RouteOutbound,
+    policy: Option<Arc<Policy>>,
+}
+
+impl ConfiguredOutbound {
+    fn source(&self, peer: Option<SocketAddr>) -> std::io::Result<Source> {
+        self.policy
+            .as_deref()
+            .map_or(Ok(Source::default()), |policy| {
+                if peer.is_none() && matches!(policy, Policy::Origin) {
+                    return Ok(Source::default());
+                }
+                policy.select(peer.map(|peer| peer.ip()))
+            })
     }
 }
 
@@ -239,20 +315,44 @@ impl Router {
         if let Some(settings) = &routes {
             settings.validate_outbounds(&outbounds)?;
         }
+        let mut routes = routes;
+        let sniffer = routes
+            .as_mut()
+            .and_then(|routing| routing.sniff.take())
+            .map(Sniffer::compile)
+            .transpose()
+            .context("routing.sniff")?
+            .flatten();
         let routes = routes
             .map(|routes| CompiledRouting::new(routes, geodata, rule_sets))
             .transpose()?;
+        let needs_origin = outbounds.values().any(|outbound| {
+            matches!(
+                outbound.send_through,
+                Some(proxy_config::SendThrough::Origin)
+            )
+        });
         let outbounds = outbounds
             .into_iter()
-            .map(|(name, config)| {
-                let outbound = RouteOutbound::new(config, base, resolver.nodes())
+            .map(|(name, mut config)| {
+                let policy = config
+                    .send_through
+                    .take()
+                    .map(|value| Arc::new(Policy::from(value)));
+                ensure!(
+                    config.protocol != Protocol::Reject || policy.is_none(),
+                    "outbound {name}: sendThrough requires a network connection"
+                );
+                let protocol = RouteOutbound::new(config, base, resolver.nodes())
                     .with_context(|| format!("outbound {name}"))?;
-                Ok((name, Arc::new(outbound)))
+                Ok((name, Arc::new(ConfiguredOutbound { protocol, policy })))
             })
             .collect::<Result<_>>()?;
         Ok(Self {
             routes,
+            sniffer,
             outbounds,
+            needs_origin,
             resolver,
         })
     }
@@ -260,9 +360,38 @@ impl Router {
     pub fn direct(resolver: Resolver) -> Self {
         Self {
             routes: None,
+            sniffer: None,
             outbounds: BTreeMap::new(),
+            needs_origin: false,
             resolver,
         }
+    }
+
+    pub fn needs_origin(&self) -> bool {
+        self.needs_origin
+    }
+
+    pub fn sniffer(
+        &self,
+        inbound: &str,
+        target: &Destination,
+        original: IpAddr,
+    ) -> Option<&Sniffer> {
+        self.sniffer
+            .as_ref()
+            .filter(|sniffer| sniffer.applies(inbound, target, Some(original)))
+    }
+
+    fn sniffed_destination<'a>(
+        &self,
+        target: &'a Destination,
+        sniffed: Option<&Sniffed>,
+    ) -> Cow<'a, Destination> {
+        self.sniffer
+            .as_ref()
+            .map_or(Cow::Borrowed(target), |sniffer| {
+                sniffer.destination(target, sniffed)
+            })
     }
 
     pub fn resolver(&self) -> &Resolver {
@@ -285,24 +414,60 @@ impl Router {
         target: &Destination,
         ipv4: Option<bool>,
     ) -> Result<Stream> {
+        self.connect_sniffed(inbound, source, target, ipv4, None)
+            .await
+    }
+
+    pub async fn connect_sniffed(
+        &self,
+        inbound: &str,
+        source: SocketAddr,
+        original: &Destination,
+        ipv4: Option<bool>,
+        sniffed: Option<&Sniffed>,
+    ) -> Result<Stream> {
+        let destination = self.sniffed_destination(original, sniffed);
+        let target = destination.as_ref();
         let Selection {
             outbound,
             addresses,
             ..
-        } = self.selection(inbound, source, target, "tcp", ipv4).await?;
-        match outbound.map(Arc::as_ref).unwrap_or(&RouteOutbound::Direct) {
-            RouteOutbound::Direct => {
-                let stream = if addresses.is_empty() {
-                    self.resolver.tcp(target, ipv4).await?
-                } else {
-                    crate::network::outbound::tcp_any(&addresses).await?
-                };
-                stream.set_nodelay(true)?;
-                Ok(Box::new(stream))
+        } = self
+            .selection(
+                inbound,
+                source,
+                "tcp",
+                RouteTarget {
+                    original,
+                    destination: target,
+                    ipv4,
+                    sniffed,
+                },
+            )
+            .await?;
+        let bind = outbound.map_or(Ok(Source::default()), |outbound| {
+            outbound.source(Some(source))
+        })?;
+        bind.scope(async {
+            match outbound
+                .map(|outbound| &outbound.protocol)
+                .unwrap_or(&RouteOutbound::Direct)
+            {
+                RouteOutbound::Direct => {
+                    let stream = if addresses.is_empty() {
+                        self.resolver.tcp(target, ipv4).await?
+                    } else {
+                        crate::network::outbound::tcp_any(&addresses).await?
+                    };
+                    stream.set_nodelay(true)?;
+                    Ok(Box::new(stream) as Stream)
+                }
+                RouteOutbound::Reject => bail!("rejected by routing"),
+                // Keep the largest protocol handshake out of every long-lived relay future.
+                proxy => Box::pin(proxy.connect_tcp(target)).await,
             }
-            RouteOutbound::Reject => bail!("rejected by routing"),
-            proxy => proxy.connect_tcp(target).await,
-        }
+        })
+        .await
     }
 
     pub async fn udp(
@@ -334,9 +499,64 @@ impl Router {
         ipv4: Option<bool>,
     ) -> Result<DatagramLink> {
         let route = self
-            .udp_route_for_family(inbound, source, target, ipv4)
+            .select_udp(
+                inbound,
+                source,
+                RouteTarget {
+                    original: target,
+                    destination: target,
+                    ipv4,
+                    sniffed: None,
+                },
+            )
             .await?;
         self.open_udp(route, target, None).await
+    }
+
+    pub async fn udp_sniffed(
+        &self,
+        inbound: &str,
+        source: SocketAddr,
+        original: Destination,
+        ipv4: Option<bool>,
+        sniffed: Option<&Sniffed>,
+    ) -> Result<(DatagramLink, Destination)> {
+        let (route, override_target) = self
+            .udp_selection(inbound, source, &original, ipv4, sniffed)
+            .await?;
+        let target = override_target.unwrap_or(original);
+        let link = self.open_udp(route, &target, None).await?;
+        Ok((link, target))
+    }
+
+    pub async fn udp_selection(
+        &self,
+        inbound: &str,
+        source: SocketAddr,
+        original: &Destination,
+        ipv4: Option<bool>,
+        sniffed: Option<&Sniffed>,
+    ) -> Result<(UdpRoute, Option<Destination>)> {
+        let destination = self.sniffed_destination(original, sniffed);
+        let route = self
+            .select_udp(
+                inbound,
+                source,
+                RouteTarget {
+                    original,
+                    destination: &destination,
+                    ipv4,
+                    sniffed,
+                },
+            )
+            .await?;
+        Ok((
+            route,
+            match destination {
+                Cow::Owned(target) if target != *original => Some(target),
+                _ => None,
+            },
+        ))
     }
 
     pub async fn udp_route(
@@ -345,32 +565,47 @@ impl Router {
         source: SocketAddr,
         target: &Destination,
     ) -> Result<UdpRoute> {
-        self.udp_route_for_family(inbound, source, target, None)
-            .await
+        Ok(self
+            .udp_selection(inbound, source, target, None, None)
+            .await?
+            .0)
     }
 
-    async fn udp_route_for_family(
+    async fn select_udp(
         &self,
         inbound: &str,
         source: SocketAddr,
-        target: &Destination,
-        ipv4: Option<bool>,
+        target: RouteTarget<'_>,
     ) -> Result<UdpRoute> {
         let Selection {
             name,
             outbound,
             addresses,
-        } = self.selection(inbound, source, target, "udp", ipv4).await?;
-        let direct_match = match outbound.map(Arc::as_ref) {
+        } = self.selection(inbound, source, "udp", target).await?;
+        let bind = outbound.map_or(Ok(Source::default()), |outbound| {
+            outbound.source(Some(source))
+        })?;
+        let direct_match = match outbound.map(|outbound| &outbound.protocol) {
             Some(RouteOutbound::Reject) => bail!("rejected by routing"),
-            None | Some(RouteOutbound::Direct) => addresses.first().copied(),
+            None | Some(RouteOutbound::Direct) => {
+                let address = addresses
+                    .iter()
+                    .copied()
+                    .find(|address| bind.allows(address.ip()));
+                ensure!(
+                    addresses.is_empty() || address.is_some(),
+                    "sendThrough has no source IP for the matched destination address family"
+                );
+                address
+            }
             Some(_) => None,
         };
         Ok(UdpRoute {
             name: name.cloned(),
             outbound: outbound.cloned(),
+            source: bind,
             direct_match,
-            ipv4,
+            ipv4: target.ipv4,
         })
     }
 
@@ -380,27 +615,32 @@ impl Router {
         target: &Destination,
         association: Option<u64>,
     ) -> Result<DatagramLink> {
-        match route.outbound.as_deref() {
-            None | Some(RouteOutbound::Direct) => Ok(DatagramLink::Direct(
-                connect_udp_address(route.direct_address(&self.resolver, target).await?).await?,
-            )),
-            Some(proxy) => proxy.connect_udp(target, association).await,
-        }
+        route
+            .source
+            .scope(async {
+                match route.outbound.as_deref().map(|outbound| &outbound.protocol) {
+                    None | Some(RouteOutbound::Direct) => Ok(DatagramLink::Direct(
+                        connect_udp_address(route.direct_address(&self.resolver, target).await?)
+                            .await?,
+                    )),
+                    Some(proxy) => Box::pin(proxy.connect_udp(target, association)).await,
+                }
+            })
+            .await
     }
 
     async fn selection(
         &self,
         inbound: &str,
         source: SocketAddr,
-        target: &Destination,
         network: &str,
-        ipv4: Option<bool>,
+        target: RouteTarget<'_>,
     ) -> Result<Selection<'_>> {
         let Some(settings) = &self.routes else {
             return Ok(Selection::default());
         };
         let choice = settings
-            .outbound(inbound, source, target, network, ipv4, &self.resolver)
+            .outbound(inbound, source, network, target, &self.resolver)
             .await;
         let outbound = self
             .outbounds
@@ -725,8 +965,11 @@ impl RouteOutbound {
             Protocol::Anytls => {
                 ensure!(
                     matches!(config.transport, Transport::Raw)
-                        && matches!(config.security, Security::Tls { .. }),
-                    "AnyTLS requires its native TCP transport and TLS"
+                        && matches!(
+                            config.security,
+                            Security::Tls { .. } | Security::Reality { .. }
+                        ),
+                    "AnyTLS requires its native TCP transport and TLS or REALITY"
                 );
                 ensure!(
                     config.uuid.is_none() && config.flow.is_none() && config.cipher.is_none(),
@@ -820,13 +1063,21 @@ impl RouteOutbound {
     }
 }
 
-impl ProxyDial for RouteOutbound {
+impl ProxyDial for ConfiguredOutbound {
     fn tcp(&self, target: Destination) -> BoxFuture<'_, Result<Stream>> {
-        Box::pin(async move { self.connect_tcp(&target).await })
+        Box::pin(async move {
+            self.source(None)?
+                .scope(self.protocol.connect_tcp(&target))
+                .await
+        })
     }
 
     fn udp(&self, target: Destination) -> BoxFuture<'_, Result<DatagramLink>> {
-        Box::pin(async move { self.connect_udp(&target, None).await })
+        Box::pin(async move {
+            self.source(None)?
+                .scope(self.protocol.connect_udp(&target, None))
+                .await
+        })
     }
 }
 

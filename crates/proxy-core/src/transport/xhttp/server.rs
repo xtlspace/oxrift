@@ -56,7 +56,8 @@ impl Server {
 
         match (request.method(), session, sequence) {
             (&Method::POST, None, None) if self.allows(XhttpMode::StreamOne) => {
-                self.open(request.into_body(), &streams, None)
+                let (parts, body) = request.into_parts();
+                self.open(body, &streams, None, parts.headers)
             }
             (&Method::GET, Some(id), None) if self.settings.mode != XhttpMode::StreamOne => {
                 let Some(session) = self.sessions.get(id, true) else {
@@ -69,6 +70,7 @@ impl Server {
                     upload,
                     &streams,
                     Some(Box::new(move || session.authenticate())),
+                    request.into_parts().0.headers,
                 )
             }
             (&Method::POST, Some(id), None) if self.allows(XhttpMode::StreamUp) => {
@@ -134,12 +136,14 @@ impl Server {
         upload: Body,
         streams: &mpsc::Sender<IncomingStream>,
         authenticate: Option<Box<dyn FnOnce() + Send>>,
+        headers: http::HeaderMap,
     ) -> Response<Body> {
         let (downlink, output) = body::queue();
         if streams
             .try_send(IncomingStream {
                 stream: Box::new(Pipe::new(upload, downlink)),
                 authenticate,
+                headers,
             })
             .is_err()
         {

@@ -97,21 +97,25 @@ impl Client {
         if self.mode == XhttpMode::StreamOne {
             let request =
                 self.request(RequestKind::Upload(None), &destination, body::queued(input))?;
-            stream.own(Task::spawn(async move {
-                let _ = download.send(
-                    peer.send(request, &destination)
-                        .await
-                        .map_err(io::Error::other),
-                );
-            }));
+            stream.own(Task::spawn(crate::network::source::current().scope(
+                async move {
+                    let _ = download.send(
+                        peer.send(request, &destination)
+                            .await
+                            .map_err(io::Error::other),
+                    );
+                },
+            )));
             return Ok(Box::new(stream));
         }
         let id = wire::session_id()?;
         let get = self.request(RequestKind::Download(&id), &destination, body::empty())?;
         let downlink = destination.clone();
-        stream.own(Task::spawn(async move {
-            let _ = download.send(peer.send(get, &downlink).await.map_err(io::Error::other));
-        }));
+        stream.own(Task::spawn(crate::network::source::current().scope(
+            async move {
+                let _ = download.send(peer.send(get, &downlink).await.map_err(io::Error::other));
+            },
+        )));
         let peer = self.clone();
         let (report_error, upload_error) = oneshot::channel();
         stream.upload_error(upload_error);
@@ -121,21 +125,25 @@ impl Client {
                 &destination,
                 body::queued(input),
             )?;
-            stream.own(Task::spawn(async move {
-                if let Err(error) = peer.discard(request, &destination).await {
-                    let _ = report_error.send(io::Error::other(error));
-                }
-            }));
+            stream.own(Task::spawn(crate::network::source::current().scope(
+                async move {
+                    if let Err(error) = peer.discard(request, &destination).await {
+                        let _ = report_error.send(io::Error::other(error));
+                    }
+                },
+            )));
         } else {
             let (finish, done) = oneshot::channel();
             stream.wait_upload(done);
-            stream.own(Task::spawn(async move {
-                let result = peer.upload_packets(&destination, &id, input).await;
-                if let Err(error) = &result {
-                    let _ = report_error.send(io::Error::other(error.to_string()));
-                }
-                let _ = finish.send(result.map_err(io::Error::other));
-            }));
+            stream.own(Task::spawn(crate::network::source::current().scope(
+                async move {
+                    let result = peer.upload_packets(&destination, &id, input).await;
+                    if let Err(error) = &result {
+                        let _ = report_error.send(io::Error::other(error.to_string()));
+                    }
+                    let _ = finish.send(result.map_err(io::Error::other));
+                },
+            )));
         }
         Ok(Box::new(stream))
     }

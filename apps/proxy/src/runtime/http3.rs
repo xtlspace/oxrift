@@ -11,7 +11,8 @@ pub(super) async fn serve(
     shared: Arc<Shared>,
     cancellation: CancellationToken,
 ) {
-    if let Ok(address) = endpoint.local_addr() {
+    let listen = endpoint.local_addr().ok();
+    if let Some(address) = listen {
         log::info!("{} listening on {address} (HTTP/3)", states.borrow().label);
     }
     let mut connections = JoinSet::new();
@@ -31,6 +32,7 @@ pub(super) async fn serve(
                     continue;
                 };
                 let node = states.borrow().clone();
+                let states = states.clone();
                 let stop = cancellation.clone();
                 let shared = shared.clone();
                 connections.spawn(async move {
@@ -38,15 +40,17 @@ pub(super) async fn serve(
                     let peer = incoming.remote_address();
                     match timeout(shared.handshake, incoming).await {
                         Ok(Ok(connection)) => {
-                            let result = if let Some(server) = &node.naive {
-                                let forward = super::naive::forward(&node, &shared, stop);
+                            let result = proxy_core::network::outbound::received_on(connection.local_ip().or_else(|| listen.map(|address| address.ip())), async {
+                            if let Some(server) = &node.naive {
+                                let forward = super::naive::forward(states, &shared, stop);
                                 server.h3(connection, forward, peer, move || drop(handshake)).await
                             } else if let Some(server) = &node.masque {
                                 let forward = super::masque::forward(&node, &shared, stop);
                                 server.h3(connection, forward, move || drop(handshake)).await
                             } else {
-                                return;
-                            };
+                                Ok(())
+                            }
+                            }).await;
                             if let Err(error) = result {
                                 log::debug!("HTTP/3 connection from {peer}: {error:#}");
                             }

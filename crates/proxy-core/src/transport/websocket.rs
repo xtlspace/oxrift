@@ -24,10 +24,16 @@ fn config() -> WebSocketConfig {
         .max_message_size(Some(1024 * 1024))
 }
 
-pub(super) async fn accept(stream: Stream, path: &str) -> Result<Stream> {
+pub(super) async fn accept(
+    stream: Stream,
+    path: &str,
+    forwarding: &super::Forwarding,
+    peer: &mut std::net::SocketAddr,
+) -> Result<Stream> {
     use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
     let handler = |request: &Request, response: Response| {
         if request.uri().path() == path {
+            *peer = forwarding.client(*peer, request.headers());
             Ok(response)
         } else {
             let mut response = ErrorResponse::new(None);

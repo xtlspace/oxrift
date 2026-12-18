@@ -1,3 +1,6 @@
+mod backlog;
+mod tls_socket;
+pub(crate) use tls_socket::TlsSocket;
 #[cfg(target_os = "linux")]
 mod splice;
 
@@ -7,7 +10,10 @@ use std::{
     future::{Future, poll_fn},
     io,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Poll, ready},
     time::Duration,
 };
@@ -23,6 +29,10 @@ use tokio_util::sync::PollSemaphore;
 use crate::{Stream, transport::ProxyIo};
 
 const CHUNK: usize = 8 * 1024;
+const BULK_CHUNK: usize = 128 * 1024;
+#[cfg(target_os = "linux")]
+const RAW_CHUNK: usize = 2 * BULK_CHUNK;
+const TLS_CHUNK: usize = 64 * 1024;
 const POLLS_PER_DIRECTION: usize = 8;
 
 #[derive(Clone)]
@@ -90,27 +100,44 @@ pub enum Flow {
 
 pub struct RateLimit {
     mbps: u32,
-    next: Mutex<Instant>,
+    epoch: Instant,
+    next_ns: AtomicU64,
 }
 
 impl RateLimit {
     pub fn new(mbps: u32) -> Option<Self> {
         (mbps != 0).then(|| Self {
             mbps,
-            next: Mutex::new(Instant::now()),
+            epoch: Instant::now(),
+            next_ns: AtomicU64::new(0),
         })
     }
 
-    fn until(&self, bytes: usize) -> Instant {
-        let mut next = self.next.lock().expect("rate limit lock poisoned");
-        let now = Instant::now();
-        let time = (*next).max(now);
-        *next = time + Duration::from_nanos(bytes as u64 * 8_000 / u64::from(self.mbps));
-        *next
+    fn elapsed_ns(&self) -> u64 {
+        self.epoch.elapsed().as_nanos() as u64
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.next_ns.load(Ordering::Relaxed) > self.elapsed_ns()
+    }
+
+    fn reserve(&self, bytes: usize) -> Option<Instant> {
+        let now = self.elapsed_ns();
+        let cost = (bytes as u64 * 8_000).div_ceil(u64::from(self.mbps));
+        // One timeline per user across both directions and all connections.
+        let previous = self
+            .next_ns
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                Some(next.max(now).saturating_add(cost))
+            })
+            .expect("rate reservation always succeeds");
+        (previous > now).then(|| self.epoch + Duration::from_nanos(previous))
     }
 
     pub async fn wait(&self, bytes: usize) {
-        sleep_until(self.until(bytes)).await;
+        if let Some(deadline) = self.reserve(bytes) {
+            sleep_until(deadline).await;
+        }
     }
 }
 
@@ -120,14 +147,14 @@ pub async fn relay<A, B>(
     budget: &BufferBudget,
     idle: Duration,
     rate: Option<&RateLimit>,
-    count: impl FnMut(Flow, usize),
+    count: impl FnMut(usize, usize),
 ) -> io::Result<()>
 where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
-    let mut upload = Direction::new(budget);
-    let mut download = Direction::new(budget);
+    let mut upload = Direction::<BULK_CHUNK>::new(budget);
+    let mut download = Direction::<BULK_CHUNK>::new(budget);
     drive(idle, count, |cx, flow| match flow {
         Flow::Upload => upload.poll(cx, inbound, outbound, rate),
         Flow::Download => download.poll(cx, outbound, inbound, rate),
@@ -141,7 +168,7 @@ pub async fn relay_streams(
     budget: &BufferBudget,
     idle: Duration,
     rate: Option<&RateLimit>,
-    count: impl FnMut(Flow, usize),
+    count: impl FnMut(usize, usize),
 ) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     if budget.splice_enabled()
@@ -150,6 +177,57 @@ pub async fn relay_streams(
         && splice::eligible(outbound)
     {
         return splice::relay(inbound, outbound, budget, idle, count).await;
+    }
+    #[cfg(target_os = "linux")]
+    if rate.is_none()
+        && let (Some(left), Some(right)) = (
+            (inbound as &mut dyn std::any::Any).downcast_mut::<tokio::net::TcpStream>(),
+            (outbound as &mut dyn std::any::Any).downcast_mut::<tokio::net::TcpStream>(),
+        )
+    {
+        // A full raw socket read can use the entire per-poll byte allowance.
+        let mut upload = Direction::<RAW_CHUNK>::new(budget);
+        let mut download = Direction::<RAW_CHUNK>::new(budget);
+        let mut duplex = false;
+        return drive(idle, count, |cx, flow| {
+            // Limit unsent bytes only on sustained two-way traffic, without capping the TCP window.
+            if !duplex && upload.bulk && download.bulk {
+                duplex = true;
+                for socket in [&*left, &*right] {
+                    let _ = socket2::SockRef::from(socket).set_tcp_notsent_lowat(BULK_CHUNK as u32);
+                }
+            }
+            match flow {
+                Flow::Upload => upload.poll(cx, left, right, None),
+                Flow::Download => download.poll(cx, right, left, None),
+            }
+        })
+        .await;
+    }
+    if rate.is_none() {
+        tls_socket::prepare_download(outbound, budget);
+    }
+    if let Some(tls) = (inbound as &mut dyn std::any::Any)
+        .downcast_mut::<tokio_rustls::server::TlsStream<TlsSocket>>()
+    {
+        let mut upload = Direction::<BULK_CHUNK>::new(budget);
+        let mut download = Direction::<TLS_CHUNK>::new(budget);
+        let plain_tcp = (outbound as &dyn std::any::Any).is::<tokio::net::TcpStream>();
+        return drive(idle, count, |cx, flow| match flow {
+            Flow::Upload => {
+                // AsyncRead combines multiple TLS records in one TCP write.
+                // A plain socket has no userspace write buffer to flush.
+                if plain_tcp {
+                    upload.needs_flush = false;
+                }
+                if upload.bulk {
+                    tls.get_mut().0.enable_read_ahead(budget);
+                }
+                upload.poll(cx, tls, outbound, rate)
+            }
+            Flow::Download => download.poll_tls(cx, outbound, tls, rate),
+        })
+        .await;
     }
     relay(inbound, outbound, budget, idle, rate, count).await
 }
@@ -203,17 +281,20 @@ impl AsyncWrite for Prefixed {
 
 async fn drive(
     idle: Duration,
-    mut count: impl FnMut(Flow, usize),
+    mut count: impl FnMut(usize, usize),
     mut poll_direction: impl FnMut(&mut Context<'_>, Flow) -> Poll<io::Result<usize>>,
 ) -> io::Result<()> {
     let mut closed = [false; 2];
     let mut deadline = Instant::now() + idle;
-    let mut idle_timer = Box::pin(sleep_until(deadline));
+    let idle_timer = sleep_until(deadline);
+    tokio::pin!(idle_timer);
     poll_fn(|cx| {
         let mut runnable = closed.map(|closed| !closed);
+        let mut more = false;
         let mut transferred = [0; 2];
+        let mut bulk_started = None;
         let mut error = None;
-        // Alternate directions and yield after at most 64 KiB per direction.
+        // Bound both bytes and polls so a busy stream cannot monopolize a worker.
         for _ in 0..POLLS_PER_DIRECTION {
             for (direction, flow) in [Flow::Upload, Flow::Download].into_iter().enumerate() {
                 if !runnable[direction] {
@@ -224,7 +305,13 @@ async fn drive(
                         closed[direction] = true;
                         runnable[direction] = false;
                     }
-                    Poll::Ready(Ok(size)) => transferred[direction] += size,
+                    Poll::Ready(Ok(size)) => {
+                        transferred[direction] += size;
+                        if transferred[direction] >= 2 * BULK_CHUNK {
+                            runnable[direction] = false;
+                            more = true;
+                        }
+                    }
                     Poll::Ready(Err(failed)) => {
                         error.get_or_insert(failed);
                         runnable[direction] = false;
@@ -235,11 +322,23 @@ async fn drive(
             if error.is_some() || runnable == [false; 2] {
                 break;
             }
-        }
-        for (flow, size) in [Flow::Upload, Flow::Download].into_iter().zip(transferred) {
-            if size != 0 {
-                count(flow, size);
+            // Bound busy duplex work even below the per-direction byte cap.
+            // Short exchanges stay off the clock-reading path.
+            if transferred[0] != 0
+                && transferred[1] != 0
+                && transferred[0] + transferred[1] >= BULK_CHUNK
+            {
+                let now = std::time::Instant::now();
+                if now.duration_since(*bulk_started.get_or_insert(now))
+                    >= Duration::from_micros(100)
+                {
+                    break;
+                }
             }
+        }
+        // Publish both directions before yielding, including on partial failure.
+        if transferred != [0; 2] {
+            count(transferred[0], transferred[1]);
         }
         if let Some(error) = error {
             return Poll::Ready(Err(error));
@@ -260,7 +359,7 @@ async fn drive(
                 return Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, "relay idle")));
             }
         }
-        if runnable != [false; 2] {
+        if more || runnable != [false; 2] {
             cx.waker().wake_by_ref();
         }
         Poll::Pending
@@ -268,30 +367,47 @@ async fn drive(
     .await
 }
 
-struct Direction {
+struct Direction<const BURST: usize = BULK_CHUNK> {
     permits: PollSemaphore,
     queued: Option<Queued>,
     rate_timer: Option<Pin<Box<Sleep>>>,
+    bulk: bool,
     needs_flush: bool,
     eof: bool,
 }
 
 struct Queued {
-    data: Box<[u8]>,
+    data: backlog::Buffer,
     offset: usize,
     _permit: OwnedSemaphorePermit,
     delayed: bool,
 }
 
-impl Direction {
+impl<const BURST: usize> Direction<BURST> {
     fn new(budget: &BufferBudget) -> Self {
         Self {
             permits: PollSemaphore::new(Arc::clone(&budget.permits)),
             queued: None,
             rate_timer: None,
+            bulk: false,
             needs_flush: false,
             eof: false,
         }
+    }
+
+    fn poll_tls(
+        &mut self,
+        cx: &mut Context<'_>,
+        reader: &mut (impl AsyncRead + Unpin + ?Sized),
+        tls: &mut tokio_rustls::server::TlsStream<TlsSocket>,
+        rate: Option<&RateLimit>,
+    ) -> Poll<io::Result<usize>> {
+        // Drain pending ciphertext before taking more plaintext from upstream.
+        if tls.get_ref().1.wants_write() {
+            ready!(Pin::new(&mut *tls).poll_flush(cx))?;
+        }
+        self.needs_flush = false;
+        self.poll(cx, reader, tls, rate)
     }
 
     fn poll(
@@ -308,48 +424,80 @@ impl Direction {
             ready!(Pin::new(&mut *writer).poll_flush(cx))?;
             self.needs_flush = false;
         }
-        if !self.eof {
-            let permit = ready!(self.permits.poll_acquire(cx)).ok_or(io::ErrorKind::BrokenPipe)?;
-            let mut scratch = [std::mem::MaybeUninit::uninit(); CHUNK];
-            let mut buffer = ReadBuf::uninit(&mut scratch);
-            ready!(Pin::new(reader).poll_read(cx, &mut buffer))?;
-            let bytes = buffer.filled();
-            if !bytes.is_empty() {
-                if let Some(rate) = rate {
-                    let deadline = rate.until(bytes.len());
-                    match &mut self.rate_timer {
-                        Some(timer) => timer.as_mut().reset(deadline),
-                        None => self.rate_timer = Some(Box::pin(sleep_until(deadline))),
-                    }
-                    self.queued = Some(Queued {
-                        data: bytes.into(),
-                        offset: 0,
-                        _permit: permit,
-                        delayed: true,
-                    });
-                    return self.poll_queued(cx, writer);
-                }
-                let count = match Pin::new(&mut *writer).poll_write(cx, bytes) {
-                    Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                    Poll::Ready(result) => result?,
-                    Poll::Pending => 0,
-                };
-                if count < bytes.len() {
-                    self.queued = Some(Queued {
-                        data: bytes[count..].into(),
-                        offset: 0,
-                        _permit: permit,
-                        delayed: false,
-                    });
-                }
-                if count == 0 {
-                    return Poll::Pending;
-                }
-                self.needs_flush = true;
-                return Poll::Ready(Ok(count));
-            }
-            self.eof = true;
+        if self.eof {
+            ready!(Pin::new(writer).poll_shutdown(cx))?;
+            return Poll::Ready(Ok(0));
         }
+        if self.bulk {
+            if let Ok(permit) = self
+                .permits
+                .clone_inner()
+                .try_acquire_many_owned((BURST / CHUNK) as u32)
+            {
+                return self.transfer::<BURST>(cx, reader, writer, permit, None);
+            }
+            // A saturated budget still allows progress using a single unit.
+            self.bulk = false;
+        }
+        let permit = ready!(self.permits.poll_acquire(cx)).ok_or(io::ErrorKind::BrokenPipe)?;
+        self.transfer::<CHUNK>(cx, reader, writer, permit, rate)
+    }
+
+    // Keep the large scratch array on the worker stack only during bulk polls.
+    #[inline(never)]
+    fn transfer<const N: usize>(
+        &mut self,
+        cx: &mut Context<'_>,
+        reader: &mut (impl AsyncRead + Unpin + ?Sized),
+        writer: &mut (impl AsyncWrite + Unpin + ?Sized),
+        mut permit: OwnedSemaphorePermit,
+        rate: Option<&RateLimit>,
+    ) -> Poll<io::Result<usize>> {
+        let mut scratch = [std::mem::MaybeUninit::uninit(); N];
+        let mut buffer = ReadBuf::uninit(&mut scratch);
+        ready!(Pin::new(reader).poll_read(cx, &mut buffer))?;
+        let bytes = buffer.filled();
+        self.bulk = rate.is_none() && bytes.len() >= CHUNK;
+        if !bytes.is_empty() {
+            if let Some(deadline) = rate.and_then(|rate| rate.reserve(bytes.len())) {
+                match &mut self.rate_timer {
+                    Some(timer) => timer.as_mut().reset(deadline),
+                    None => self.rate_timer = Some(Box::pin(sleep_until(deadline))),
+                }
+                self.queued = Some(Queued {
+                    data: backlog::Buffer::copy(bytes),
+                    offset: 0,
+                    _permit: permit,
+                    delayed: true,
+                });
+                return self.poll_queued(cx, writer);
+            }
+            let count = match Pin::new(&mut *writer).poll_write(cx, bytes) {
+                Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Poll::Ready(result) => result?,
+                Poll::Pending => 0,
+            };
+            if count < bytes.len() {
+                // Slow or framed writers should not tie up a full bulk reservation.
+                self.bulk = false;
+                let units = (bytes.len() - count).div_ceil(CHUNK);
+                if units < permit.num_permits() {
+                    drop(permit.split(permit.num_permits() - units));
+                }
+                self.queued = Some(Queued {
+                    data: backlog::Buffer::copy(&bytes[count..]),
+                    offset: 0,
+                    _permit: permit,
+                    delayed: false,
+                });
+            }
+            if count == 0 {
+                return Poll::Pending;
+            }
+            self.needs_flush = true;
+            return Poll::Ready(Ok(count));
+        }
+        self.eof = true;
         ready!(Pin::new(writer).poll_shutdown(cx))?;
         Poll::Ready(Ok(0))
     }

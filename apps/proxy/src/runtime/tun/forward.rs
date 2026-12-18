@@ -186,16 +186,32 @@ impl Forward {
         if let Some(service) = &self.dns {
             return dns_tcp(service, stream, self.shared.idle).await;
         }
+        let target = self.destination();
+        let (prefix, sniffed) = if let Some(sniffer) =
+            self.router
+                .sniffer(&self.inbound, &target, self.target.ip())
+        {
+            sniffer
+                .tcp(&mut stream, target.port, &self.shared.budget)
+                .await
+        } else {
+            (Bytes::new(), None)
+        };
         let mut remote = timeout(
             self.shared.connect,
-            self.router.connect_family(
+            self.router.connect_sniffed(
                 &self.inbound,
                 self.source,
-                &self.destination(),
+                &target,
                 self.mapping.as_ref().map(|lease| lease.address.is_ipv4()),
+                sniffed.as_ref(),
             ),
         )
         .await??;
+        if !prefix.is_empty() {
+            timeout(self.shared.idle, remote.write_all(&prefix)).await??;
+        }
+        drop(prefix);
         relay::relay(
             &mut stream,
             &mut *remote,
@@ -225,17 +241,36 @@ impl Forward {
             }
             return Ok(());
         }
-        let target = self.destination();
-        let mut remote = timeout(
+        let original = self.destination();
+        let (pending, sniffed) = if let Some(sniffer) =
+            self.router
+                .sniffer(&self.inbound, &original, self.target.ip())
+        {
+            sniffer
+                .udp(
+                    &mut receive,
+                    |payload| &payload.bytes,
+                    original.port,
+                    &self.shared.budget,
+                )
+                .await
+        } else {
+            (Vec::new(), None)
+        };
+        let (mut remote, target) = timeout(
             self.shared.connect,
-            self.router.udp_family(
+            self.router.udp_sniffed(
                 &self.inbound,
                 self.source,
-                &target,
+                original,
                 self.mapping.as_ref().map(|lease| lease.address.is_ipv4()),
+                sniffed.as_ref(),
             ),
         )
         .await??;
+        for payload in pending {
+            timeout(self.shared.idle, remote.send(&target, &payload.bytes)).await??;
+        }
         loop {
             let work = async {
                 tokio::select! {

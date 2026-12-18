@@ -16,8 +16,19 @@ use crate::{
     protocol::quic::{self, StreamPair},
 };
 
-pub fn server_from_files(security: &Security, base: &Path) -> Result<ServerConfig> {
-    let mut server = quic::server_from_files(security, base, false, Congestion::Cubic, false)?;
+pub fn server_from_security(
+    security: &Security,
+    base: &Path,
+    live: Option<&Arc<crate::security::LiveCertificate>>,
+) -> Result<ServerConfig> {
+    let mut server =
+        quic::server_from_security(security, base, live, false, Congestion::Cubic, false)?;
+    server.transport_config(transport(false));
+    Ok(server)
+}
+
+pub fn server_with_live(live: &Arc<crate::security::LiveCertificate>) -> Result<ServerConfig> {
+    let mut server = quic::server_live(live, &[], false, Congestion::Cubic, false)?;
     server.transport_config(transport(false));
     Ok(server)
 }

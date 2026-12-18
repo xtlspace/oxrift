@@ -27,18 +27,16 @@ pub(super) async fn serve(
         .snell
         .as_ref()
         .context("Snell listener is not configured")?;
-    let mut stream = server.stream(raw);
+    // The record codec is needed only by Snell, not by every connection task.
+    let mut stream = Box::new(server.stream(raw));
     let mut request = timeout(shared.handshake, stream.request()).await??;
     authenticated();
     loop {
         match request {
             Request::Connect(destination) => {
-                let result = timeout(
-                    shared.connect,
-                    node.router.connect(&node.name, peer, &destination),
-                )
-                .await;
-                let mut target = match result {
+                let result =
+                    timeout(shared.connect, node.tcp(shared, peer).prepare(&destination)).await;
+                let plan = match result {
                     Ok(Ok(target)) => target,
                     failure => {
                         snell::respond(&mut stream, false).await?;
@@ -48,9 +46,13 @@ pub(super) async fn serve(
                     }
                 };
                 snell::respond(&mut stream, true).await?;
+                let mut target = node
+                    .tcp(shared, peer)
+                    .finish(plan, &mut *stream, None)
+                    .await?;
                 tokio::select! {
                     _ = stop.cancelled() => return Ok(()),
-                    result = relay::relay(&mut stream, &mut *target, &shared.budget, shared.idle, None, |_, _| {}) => result?,
+                    result = relay::relay(&mut *stream, &mut *target, &shared.budget, shared.idle, None, |_, _| {}) => result?,
                 }
             }
             Request::Udp => {
@@ -59,7 +61,7 @@ pub(super) async fn serve(
                 let framing = Framing::Snell(snell::max_payload(stream.version()));
                 return tokio::select! {
                     _ = stop.cancelled() => Ok(()),
-                    result = stream_udp::forward(Box::new(stream), framing, None, node, shared, peer, &account) => result,
+                    result = stream_udp::forward(stream, framing, None, node, shared, peer, &account) => result,
                 };
             }
         }

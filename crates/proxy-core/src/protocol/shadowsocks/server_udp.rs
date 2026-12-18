@@ -113,6 +113,10 @@ impl UdpServer {
         Self { socket, mode }
     }
 
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+
     pub fn updated(&self, server: &Server) -> Self {
         Self::new(self.socket.clone(), server)
     }

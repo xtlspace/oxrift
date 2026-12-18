@@ -11,6 +11,7 @@ use proxy_core::{
     Stream,
     protocol::{Destination, address::Host},
     relay,
+    routing::TcpPlan,
     users::Session,
 };
 use tokio::{sync::mpsc, time::timeout};
@@ -19,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use super::connections::{NodeState, Shared};
 
 type Body = UnsyncBoxBody<Bytes, hyper::Error>;
-type Tunnel = (OnUpgrade, Stream, Option<Session>);
+type Tunnel = (OnUpgrade, TcpPlan, Option<Session>);
 
 pub(super) async fn serve(
     stream: Stream,
@@ -59,41 +60,32 @@ pub(super) async fn serve(
         _ = cancellation.cancelled() => return Ok(()),
         result = session => result?,
     }
-    if let Ok((upgrade, mut remote, account)) = tunnel.try_recv() {
+    if let Ok((upgrade, plan, account)) = tunnel.try_recv() {
         let upgrade = upgrade.await?;
         let rate = account.as_ref().and_then(Session::rate);
-        let count = |flow, size| {
+        let count = |up, down| {
             if let Some(account) = &account {
-                account.count(flow, size);
+                account.count_transfer(up, down);
             }
         };
         let forward = async {
-            if shared.budget.splice_enabled() {
-                let parts = upgrade
-                    .downcast::<TokioIo<Stream>>()
-                    .map_err(|_| anyhow::anyhow!("unexpected HTTP proxy upgrade transport"))?;
-                let mut local = relay::with_prefix(parts.io.into_inner(), parts.read_buf);
-                relay::relay_streams(
-                    &mut *local,
-                    &mut *remote,
-                    &shared.budget,
-                    shared.idle,
-                    rate,
-                    count,
-                )
+            let parts = upgrade
+                .downcast::<TokioIo<Stream>>()
+                .map_err(|_| anyhow::anyhow!("unexpected HTTP proxy upgrade transport"))?;
+            let mut local = relay::with_prefix(parts.io.into_inner(), parts.read_buf);
+            let mut remote = node
+                .tcp(shared, peer)
+                .finish(plan, &mut *local, account.as_ref())
                 .await?;
-            } else {
-                let mut local = TokioIo::new(upgrade);
-                relay::relay(
-                    &mut local,
-                    &mut *remote,
-                    &shared.budget,
-                    shared.idle,
-                    rate,
-                    count,
-                )
-                .await?;
-            }
+            relay::relay_streams(
+                &mut *local,
+                &mut *remote,
+                &shared.budget,
+                shared.idle,
+                rate,
+                count,
+            )
+            .await?;
             Ok::<_, anyhow::Error>(())
         };
         tokio::select! {
@@ -166,10 +158,14 @@ async fn forward(
     let Ok(destination) = destination(request.uri(), connect) else {
         return response(StatusCode::BAD_REQUEST);
     };
-    let remote = match timeout(
-        shared.connect,
-        node.router.connect(&node.name, peer, &destination),
-    )
+    let remote = match timeout(shared.connect, async {
+        let tcp = node.tcp(shared, peer);
+        if connect {
+            tcp.prepare(&destination).await
+        } else {
+            tcp.http(&destination).await.map(TcpPlan::Connected)
+        }
+    })
     .await
     {
         Ok(Ok(remote)) => remote,
@@ -190,6 +186,9 @@ async fn forward(
         };
     }
 
+    let TcpPlan::Connected(remote) = remote else {
+        unreachable!("plain HTTP is routed immediately")
+    };
     let authority = request
         .uri()
         .authority()
@@ -262,7 +261,7 @@ fn limited_upstream(
     tokio::spawn(async move {
         tokio::select! {
             _ = cancellation.cancelled() => {}
-            _ = relay::relay(&mut stream, &mut *remote, &budget, idle, account.rate(), |flow, size| account.count(flow, size)) => {}
+            _ = relay::relay(&mut stream, &mut *remote, &budget, idle, account.rate(), |up, down| account.count_transfer(up, down)) => {}
         }
     });
     Box::new(local)

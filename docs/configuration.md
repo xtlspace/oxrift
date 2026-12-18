@@ -34,13 +34,36 @@ tun:
   inbound: local_tun  # 引用该实例中的 TUN 入站名
   # wintun_dll: "./drivers/wintun.dll"  # 可选，Windows 的 DLL 文件路径
 
+# acme:  # 可选。本地和托管 TLS 入站共用的自动证书设置
+#   email: "ops@example.com"
+#   # directory_url: "https://acme-staging-v02.api.letsencrypt.org/directory"
+#   http_01:
+#     listen: "0.0.0.0:80"
+#     # webroot: "./www"  # 使用现有 Web 服务时替换 listen
+
 remote_configs:
   airport_a:  # “airport_a”为可自定义的面板连接名
     interface: v2node  # 远程配置接口
     url: "https://panel-a.example.net"
     token: AIRPORT_A_NODE_TOKEN  # 替换为实际的面板密钥
     node_ids: [12, 13]
+    # trusted_proxies: ["127.0.0.1", "192.0.2.0/24"]  # 覆盖面板下发的可信代理范围
+    # tls_certificates: {}  # 面板选择已有证书时，按 V2Node 节点 ID 指定文件
     max_user_staleness: "30m"  # 可选，旧用户名单可用时长
+  xboard_hk:  # “xboard_hk”为可自定义的连接名
+    interface: xbnode
+    mode: machine
+    url: https://xboard.example.com
+    machine_id: 7
+    token: "填入 Xboard 的机器 Token"
+    # max_user_staleness: "30m"
+    # tls_certificates: {}  # 按 Xboard 节点 ID 配置本地证书
+  ppanel_hk:  # “ppanel_hk”为可自定义的连接名
+    interface: ppanel
+    url: https://ppanel.example.com
+    server_ids: [3]
+    secret_key: "填入 PPanel 节点密钥"
+    # tls_certificates: {}  # 按服务器和监听配置本地证书
 ```
 
 | 字段 | 说明 |
@@ -59,11 +82,18 @@ remote_configs:
 | `tun.enabled` | 默认 `false`，用于启用选中的 [TUN 入站](inbounds/tun.md)。 |
 | `tun.config`、`tun.inbound` | 启用时必填，分别引用本地实例和其中的 TUN 入站。 |
 | `tun.wintun_dll` | 可选，Windows DLL 路径。省略时使用 `oxrift.exe` 同目录下的 `wintun.dll`。 |
+| `acme` | 可选。配置 CA、联系邮箱和 HTTP 验证方式。见 [ACME 自动证书](security/acme.md)。 |
 | `remote_configs` | 可选，键为自定义连接名，每项填写接口和连接参数。 |
-| `remote_configs.<连接名>.interface` | 必填，接口标识。`v2node` 的配置见 [V2Node](panels/v2node.md)。 |
-| `remote_configs.<连接名>.url` | V2Node 面板的 HTTPS 基础地址。 |
-| `remote_configs.<连接名>.token` | V2Node 节点通讯密钥。 |
-| `remote_configs.<连接名>.node_ids` | 此面板分配给本机的节点 ID 列表。 |
+| `remote_configs.<连接名>.interface` | 必填，接口标识。接口配置见 [V2Node](panels/v2node.md)、[Xboard 机器模式](panels/xbnode.md) 和 [PPanel](panels/ppanel.md)。 |
+| `remote_configs.<连接名>.url` | 面板的 HTTPS 基础地址。 |
+| `remote_configs.<连接名>.token` | V2Node 节点通讯密钥或 Xboard 机器 Token。 |
+| `remote_configs.<连接名>.trusted_proxies` | 可选。此 V2Node 连接下所有节点信任的代理 IP 或 CIDR。省略时使用各节点的面板设置，填 `[]` 清空。见[真实 IP](panels/v2node.md#真实-ip)。 |
+| `remote_configs.<连接名>.node_ids` | V2Node 分配给本机的节点 ID 列表。 |
+| `remote_configs.<连接名>.mode` | Xboard 必填，填 `machine`。 |
+| `remote_configs.<连接名>.machine_id` | Xboard 服务器管理里的机器 ID，节点由面板分配。 |
+| `remote_configs.<连接名>.server_ids` | PPanel 服务器 ID 列表。 |
+| `remote_configs.<连接名>.secret_key` | PPanel 节点密钥。 |
+| `remote_configs.<连接名>.tls_certificates` | 可选，配置本机证书和私钥路径。键格式见 [V2Node](panels/v2node.md#本机证书)、[Xboard](panels/xbnode.md#协议与-tls) 和 [PPanel](panels/ppanel.md#支持的配置)。 |
 | `remote_configs.<连接名>.max_user_staleness` | 可选，面板同步中断后，旧用户列表还能用于接受新连接的最长时间。 |
 
 `config_files` 和 `remote_configs` 可以分别填写，也可以同时使用。两项均省略或为空时，Oxrift 记录一条 WARN 并继续运行。每张表内的名称须唯一。
@@ -122,7 +152,10 @@ inbounds:
 #       device_limit: 2
 
 outbounds:
-  direct: { protocol: direct }  # “direct”为可自定义的出站名
+  direct:  # “direct”为可自定义的出站名
+    protocol: direct
+    # sendThrough: ["2001:db8::10", "203.0.113.10"]  # 使用本机出口地址
+    # sendThrough: origin  # 使用入站实际接收地址，也可单独填 srcip
   block: { protocol: reject }  # “block”为可自定义的出站名
   proxy:  # “proxy”为可自定义的出站名
     name: "我的代理节点"
@@ -150,6 +183,7 @@ outbounds:
 | 位置 | 字段和用途 |
 | --- | --- |
 | `inbounds.<名称>` | `protocol` 选择协议，`listen` 指定监听地址和端口，`user_set` 引用用户集合。TUN 使用 `tun` 块。见[入站通用字段](inbounds/README.md)。 |
+| `outbounds.<名称>.sendThrough` | 可选。指定源 IP、CIDR、地址列表或单独填写 `origin`、`srcip`。见[绑定出站源 IP](outbounds/README.md#绑定出站源-ip)。 |
 | `user_sets.<集合名>.<用户名>` | `uuid`、`password`、`key` 是认证凭据。`flow` 用于 VLESS Vision。`speed_limit`、`device_limit` 分别控制速率和同时在线的来源 IP 数。见[用户集合](inbounds/README.md#用户集合)。 |
 | `outbounds.<名称>` | `name` 是可选显示名称，`protocol` 选择协议，`server`、`port` 指定远端节点。路由和 DNS 引用映射键。见[出站通用字段](outbounds/README.md)。 |
 | `transport`、`security` | 入站和出站的[传输类型及子字段](transports/README.md)与[安全类型及子字段](security/README.md)按协议选择。 |
@@ -163,13 +197,13 @@ outbounds:
 | VMess | 出站 `cipher`、`packet_encoding`，两端均可配置 `multiplex`、`udp_over_tcp`。[入站](inbounds/vmess.md) · [出站](outbounds/vmess.md) |
 | Trojan | 入站通过用户集合配置密码，出站通过 `password` 认证。[入站](inbounds/trojan.md) · [出站](outbounds/trojan.md) |
 | Shadowsocks | `cipher` 选择算法，`password` 或 `server_key` 提供凭据，`udp_over_tcp` 两端可选。2022 AES 入站可关联用户集合。[入站](inbounds/shadowsocks.md) · [出站](outbounds/shadowsocks.md) |
-| AnyTLS | 入站 `anytls.padding_scheme` 控制填充，出站 `password` 用于认证。[入站](inbounds/anytls.md) · [出站](outbounds/anytls.md) |
+| AnyTLS | 使用原生 TCP，安全性可选 TLS 或 [REALITY](security/reality.md)。入站 `anytls.padding_scheme` 控制填充，出站 `password` 用于认证。[入站](inbounds/anytls.md) · [出站](outbounds/anytls.md) |
 | Hysteria2 | `hysteria2.bandwidth` 的 `up_mbps`、`down_mbps` 配上下行速率，`hysteria2.obfs` 的 `type`、`password` 配混淆。入站 `ignore_client_bandwidth` 控制协商，出站 `ports`、`hop_interval` 控制跳跃端口。[入站](inbounds/hysteria2.md) · [出站](outbounds/hysteria2.md) |
 | TUIC | `tuic.congestion_control` 选择拥塞控制，Brutal 使用 `brutal_mbps`。入站 `zero_rtt_handshake`、出站 `udp_relay_mode`。[入站](inbounds/tuic.md) · [出站](outbounds/tuic.md) |
 | Mieru | `mieru.network`、`mieru.mtu` 配网络类型和 UDP MTU，入站可要求 `require_user_hint`，出站用 `username`、`password`。[入站](inbounds/mieru.md) · [出站](outbounds/mieru.md) |
 | Snell | `snell.psk`、`snell.version`、`snell.mode` 配密钥和模式。[入站](inbounds/snell.md) · [出站](outbounds/snell.md) |
 | MASQUE | `masque.username`、`masque.password`、`masque.path` 配认证和路径，出站额外支持 `host`、`headers`、`remote_nameserver`。[入站](inbounds/masque.md) · [出站](outbounds/masque.md) |
-| NaïveProxy | 入站 `naive.homepage` 配站点首页，出站用 `username`、`password`。两端均可配置 `udp_over_tcp`。[入站](inbounds/naive.md) · [出站](outbounds/naive.md) |
+| NaïveProxy | [V2Node 托管](panels/v2node.md#节点协议)可选 HTTP/2、HTTP/3 或两者同时监听。本地入站 `naive.homepage` 配站点首页，出站用 `username`、`password`。两端均可配置 `udp_over_tcp`。[入站](inbounds/naive.md) · [出站](outbounds/naive.md) |
 | 直连、拒绝 | 使用 `protocol: direct` 或 `protocol: reject`。[直连](outbounds/direct.md) · [拒绝](outbounds/reject.md) |
 
 ### DNS
@@ -225,6 +259,17 @@ dns:
 ```yaml
 routing:
   resolve_destination: true  # 需要目标 IP 时才解析域名，默认 false
+  sniff:
+    enabled: false
+    inbounds: []  # 空列表适用所有支持嗅探的入站，也可引用 inbounds 下的 tun_in
+    mode: route_only  # 可改为 override_destination，允许使用嗅探域名拨号
+    only_missing_domain: true
+    timeout: "100ms"
+    protocols:
+      http: [80, 8080]
+      tls: [443, 8443]
+      quic: [443, 8443]
+    skip_destination_cidrs: []
   rules:
     - match:
         domains: ["ads.example.net"]
@@ -232,6 +277,7 @@ routing:
     # 下面按需选择路由匹配条件，同一规则中的各项须同时成立
     # - match:
     #     domain_suffixes: ["example.org"]
+    #     domain_source: auto  # 可选 original、sniffed、sni 或 http_host
     #     domain_keywords: ["keyword"]
     #     domain_wildcards: ["*.example.org"]
     #     domain_regexes: ['^service[0-9]+[.]example[.]org$']
@@ -244,6 +290,7 @@ routing:
     #     destination_ports: [443, "8000-8080"]
     #     source_ports: ["1024-65535"]
     #     network: tcp  # 或 udp
+    #     sniffed_protocols: [tls, quic]  # 匹配嗅探识别出的协议
     #     inbounds: [local_http]
     #     and: [{ network: tcp }, { destination_ports: [443] }]
     #     or: [{ domains: ["one.example.org"] }, { domains: ["two.example.org"] }]
@@ -270,7 +317,7 @@ routing:
 
 | 字段 | 说明 |
 | --- | --- |
-| `routing` | `rules` 按顺序匹配，`resolve_destination` 控制目标解析，`default_outbound` 指定兜底。各匹配条件见[路由](routing.md)。 |
+| `routing` | `rules` 按顺序匹配，`resolve_destination` 控制目标解析，`default_outbound` 指定兜底。各匹配条件见[路由](routing.md)，`sniff` 的用法见[流量嗅探](sniff.md)。 |
 | `geodata` | `geosite` 和 `geoip` 选择本地文件或远程数据，`refresh_interval` 控制更新周期。见 [GeoSite 和 GeoIP](geodata.md)。 |
 | `rule_providers` | 具名的本地或远程域名规则集。`format` 填 `native_yaml`，自定义规则文件字段见[规则提供者](rule-providers.md)。 |
 

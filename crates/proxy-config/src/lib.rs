@@ -1,3 +1,4 @@
+mod acme;
 mod certificate_pin;
 mod dns;
 mod geodata;
@@ -9,11 +10,15 @@ mod named;
 mod quic;
 mod rule_provider;
 mod schema;
+mod send_through;
+mod sniff;
+mod trusted_proxies;
 mod tun;
 mod udp_over_tcp;
 pub mod vless_encryption;
 mod xhttp;
 
+pub use acme::{AcmeChallenge, AcmeDns, AcmeHttp, AcmeRequest, AcmeSettings};
 pub use certificate_pin::CertificatePin;
 pub use dns::{
     Dns, DnsCache, DnsFallbackFilter, DnsNameserver, DnsNameserverOptions, DnsRule, FakeIp,
@@ -27,6 +32,9 @@ pub use multiplex::{MultiplexInbound, MultiplexOutbound, MultiplexProtocol};
 pub use quic::*;
 pub use rule_provider::{DomainRule, DomainRuleFile, RuleProvider, RuleProviderFormat};
 pub use schema::*;
+pub use send_through::SendThrough;
+pub use sniff::{Sniff, SniffMode, SniffProtocol};
+pub use trusted_proxies::TrustedProxies;
 pub use tun::{Tun, TunDnsMode};
 pub use udp_over_tcp::{UdpOverTcp, UotVersion};
 pub use xhttp::{HttpVersion, Xhttp, XhttpMode};

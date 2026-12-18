@@ -52,7 +52,22 @@ pub struct Client {
     config: ClientConfig,
     credentials: Credentials,
     obfs: Option<Arc<str>>,
-    state: Mutex<Option<Arc<Peer>>>,
+    state: Mutex<crate::network::source::Cache<Arc<Peer>>>,
+}
+
+struct PeerReader<R> {
+    reader: R,
+    _peer: Arc<Peer>,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for PeerReader<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.reader).poll_read(cx, buf)
+    }
 }
 
 struct Peer {
@@ -107,14 +122,15 @@ impl Client {
             config,
             credentials,
             obfs,
-            state: Mutex::new(None),
+            state: Mutex::new(crate::network::source::Cache::new()),
         })
     }
 
     async fn peer(&self) -> Result<Arc<Peer>> {
+        let source = crate::network::source::current();
         let mut state = self.state.lock().await;
         if let Some(peer) = state
-            .as_ref()
+            .get(&source)
             .filter(|peer| peer.connection.close_reason().is_none())
         {
             return Ok(peer.clone());
@@ -126,6 +142,7 @@ impl Client {
             "[::]:0"
         }
         .parse()?;
+        let local = crate::network::outbound::udp_local(local, address.ip())?;
         let (endpoint, hopping) = match &self.credentials {
             Credentials::Hysteria2 {
                 hops: Some(plan), ..
@@ -189,7 +206,7 @@ impl Client {
                 peer.udp.clone(),
             ));
         }
-        *state = Some(peer.clone());
+        state.put(source, peer.clone());
         Ok(peer)
     }
 
@@ -201,12 +218,21 @@ impl Client {
                 hysteria2::write_request(&mut send, target).await?;
                 Ok(Box::new(StreamPair(
                     send,
-                    hysteria2::ResponseReader::new(recv),
+                    PeerReader {
+                        reader: hysteria2::ResponseReader::new(recv),
+                        _peer: peer,
+                    },
                 )))
             }
             Wire::Tuic => {
                 tuic::write_request(&mut send, target).await?;
-                Ok(Box::new(StreamPair(send, recv)))
+                Ok(Box::new(StreamPair(
+                    send,
+                    PeerReader {
+                        reader: recv,
+                        _peer: peer,
+                    },
+                )))
             }
         }
     }

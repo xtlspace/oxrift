@@ -2,7 +2,9 @@ use std::{
     future::Future,
     io,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll, ready},
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -12,7 +14,7 @@ use http::{HeaderMap, Method, Request, Response, StatusCode};
 use proxy_config::Transport;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::mpsc,
+    sync::{Notify, Semaphore, mpsc},
 };
 
 use super::{IncomingStream, Stream};
@@ -20,6 +22,31 @@ use super::{IncomingStream, Stream};
 const WINDOW: u32 = 64 * 1024;
 const MAX_CHUNK: usize = 16 * 1024;
 const MAX_GRPC_FRAME: usize = 1024 * 1024;
+
+// Only advertise extra receive credit after sustained consumption. The connection
+// window bounds all multiplexed streams together, even after SETTINGS is applied.
+const LARGE_WINDOW: u32 = 1024 * 1024;
+static LARGE_CONNECTIONS: Semaphore = Semaphore::const_new(64);
+
+struct Demand {
+    signal: Arc<Notify>,
+    since: Instant,
+    consumed: usize,
+}
+
+impl Demand {
+    fn consume(&mut self, size: usize) {
+        self.consumed += size;
+        if self.consumed >= 2 * WINDOW as usize {
+            let now = Instant::now();
+            if now.duration_since(self.since) <= Duration::from_secs(1) {
+                self.signal.notify_one();
+            }
+            self.since = now;
+            self.consumed = 0;
+        }
+    }
+}
 
 pub(super) async fn accept(
     socket: Stream,
@@ -35,10 +62,21 @@ pub(super) async fn accept(
     let policy = transport.clone();
     let (tx, rx) = mpsc::channel(8);
     tokio::spawn(async move {
+        let signal = Arc::new(Notify::new());
+        let mut credit = None;
         loop {
             let next = tokio::select! {
                 value = connection.accept() => value,
                 _ = tx.closed() => return,
+                _ = signal.notified(), if credit.is_none() => {
+                    if let Ok(slot) = LARGE_CONNECTIONS.try_acquire()
+                        && connection.set_initial_window_size(LARGE_WINDOW).is_ok()
+                    {
+                        connection.set_target_window_size(LARGE_WINDOW);
+                        credit = Some(slot);
+                    }
+                    continue;
+                }
             };
             let Some(Ok((request, mut reply))) = next else {
                 return;
@@ -82,12 +120,12 @@ pub(super) async fn accept(
                 );
             }
             if let Ok(writer) = reply.send_response(response, false) {
+                let (parts, body) = request.into_parts();
                 slot.send(IncomingStream {
-                    stream: Box::new(HttpStream::new(
-                        Body::Ready(request.into_body()),
-                        writer,
-                        format,
-                    )),
+                    headers: parts.headers,
+                    stream: Box::new(
+                        HttpStream::new(Body::Ready(body), writer, format).track(signal.clone()),
+                    ),
                     authenticate: None,
                 });
             }
@@ -102,14 +140,29 @@ pub(super) async fn connect(
     server: &str,
     tls: bool,
 ) -> Result<Stream> {
-    let (requests, connection) = h2::client::Builder::new()
+    let (requests, mut connection) = h2::client::Builder::new()
         .initial_window_size(WINDOW)
         .initial_connection_window_size(2 * WINDOW)
         .max_header_list_size(16 * 1024)
         .handshake(socket)
         .await?;
+    let signal = Arc::new(Notify::new());
+    let demand = signal.clone();
     tokio::spawn(async move {
-        let _ = connection.await;
+        loop {
+            tokio::select! {
+                _ = &mut connection => return,
+                _ = demand.notified() => {
+                    if let Ok(_credit) = LARGE_CONNECTIONS.try_acquire()
+                        && connection.set_initial_window_size(LARGE_WINDOW).is_ok()
+                    {
+                        connection.set_target_window_size(LARGE_WINDOW);
+                        let _ = connection.await;
+                        return;
+                    }
+                }
+            }
+        }
     });
     let (host, path, format, method) = match transport {
         Transport::Grpc {
@@ -142,11 +195,9 @@ pub(super) async fn connect(
         .ready()
         .await?
         .send_request(request.body(())?, false)?;
-    Ok(Box::new(HttpStream::new(
-        Body::Waiting(response),
-        writer,
-        format,
-    )))
+    Ok(Box::new(
+        HttpStream::new(Body::Waiting(response), writer, format).track(signal),
+    ))
 }
 
 fn grpc_path(service: &str) -> String {
@@ -179,6 +230,7 @@ impl Framing {
 type CancelStream = Box<dyn FnOnce(SendStream<Bytes>) + Send>;
 
 struct HttpStream {
+    demand: Option<Demand>,
     body_reader: Body,
     writer: Option<SendStream<Bytes>>,
     on_cancel: Option<CancelStream>,
@@ -234,6 +286,7 @@ impl Drop for HttpStream {
 impl HttpStream {
     fn new(body_reader: Body, writer: SendStream<Bytes>, format: Framing) -> Self {
         Self {
+            demand: None,
             body_reader,
             writer: Some(writer),
             on_cancel: None,
@@ -244,6 +297,15 @@ impl HttpStream {
             input_done: false,
             output_done: false,
         }
+    }
+
+    fn track(mut self, signal: Arc<Notify>) -> Self {
+        self.demand = Some(Demand {
+            signal,
+            since: Instant::now(),
+            consumed: 0,
+        });
+        self
     }
 
     fn reader(&mut self) -> &mut RecvStream {
@@ -277,6 +339,9 @@ impl AsyncRead for HttpStream {
                 let len = self.body.len().min(output.remaining());
                 output.put_slice(&self.body[..len]);
                 self.body.advance(len);
+                if let Some(demand) = &mut self.demand {
+                    demand.consume(len);
+                }
                 if !self.format.is_grpc() {
                     self.reader()
                         .flow_control()

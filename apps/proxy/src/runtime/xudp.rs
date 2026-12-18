@@ -3,12 +3,9 @@ use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 use anyhow::{Result, ensure};
 use proxy_core::{
     Stream,
-    protocol::{
-        Destination,
-        datagram::{DatagramBuffer, DatagramLink},
-        xudp,
-    },
+    protocol::{Destination, datagram::DatagramBuffer, xudp},
     relay::Flow,
+    routing::{UdpPackets, UdpTunnel},
     users::Session,
 };
 use tokio::{
@@ -158,8 +155,13 @@ async fn receive_frames(
         if targets.len() >= MAX_TARGETS {
             continue;
         }
-        if let Some(global_id) = global_id {
-            if let Ok(link) = carrier.attach(frame.id, global_id, &destination).await {
+        if let Some(global_id) = global_id
+            && !node.router.inspect_udp(&node.name, &destination)
+        {
+            if let Ok(link) = carrier
+                .attach(frame.id, global_id, &destination, None)
+                .await
+            {
                 link.send(payload);
                 targets.insert(key, Target::Global(link));
             }
@@ -168,7 +170,7 @@ async fn receive_frames(
         let Ok(permit) = shared.permits.clone().try_acquire_owned() else {
             continue;
         };
-        let (send, receive) = mpsc::channel(4);
+        let (send, receive) = mpsc::channel(8);
         if send.try_send(payload).is_err() {
             continue;
         }
@@ -178,10 +180,46 @@ async fn receive_frames(
         let shared = shared.clone();
         let user = user.clone();
         jobs.spawn(async move {
+            let (mut receive, found) = node
+                .router
+                .udp_packets(
+                    &node.name,
+                    &destination,
+                    receive,
+                    |p| &p.data,
+                    &shared.budget,
+                )
+                .await;
+            if let Some(global_id) = global_id {
+                // Never wait for more fragments in the multiplexed frame reader.
+                drop(permit);
+                let carrier = global::Carrier {
+                    node: &node,
+                    shared: &shared,
+                    user: &user,
+                    peer,
+                    replies: &replies,
+                };
+                if let Ok(link) = carrier
+                    .attach(frame.id, global_id, &destination, found.as_ref())
+                    .await
+                {
+                    tokio::select! {
+                        _ = link.closed() => {}
+                        _ = async {
+                            while let Some(payload) = receive.recv().await {
+                                link.send(payload);
+                            }
+                        } => {}
+                    }
+                }
+                return;
+            }
             let _permit = permit;
             let link = timeout(
                 shared.connect,
-                node.router.udp(&node.name, peer, &destination),
+                node.router
+                    .udp_tunnel(&node.name, peer, &destination, found.as_ref(), None),
             )
             .await;
             if let Ok(Ok(link)) = link {
@@ -200,9 +238,9 @@ async fn receive_frames(
 }
 
 async fn datagrams(
-    mut link: DatagramLink,
+    mut link: UdpTunnel,
     (id, destination): (u16, Destination),
-    mut receive: mpsc::Receiver<Payload>,
+    mut receive: UdpPackets<Payload>,
     replies: mpsc::Sender<Reply>,
     shared: &Shared,
     user: &Session,

@@ -4,13 +4,15 @@ use anyhow::{Context, Result, ensure};
 use proxy_config::{Inbound, Protocol, ProxyConfig, Security, Transport, UserSet};
 use proxy_core::{
     routing::{Router, geodata::GeoData, rule_sets::RuleSets},
+    security::LiveCertificate,
     transport::Ingress,
     users::{UserSpec, Users},
 };
 
 use super::{
-    anytls, config_source, connections::NodeState, geodata, mieru, naive, parse_speed, passwords,
-    quic, rule_providers,
+    acme, anytls, config_source,
+    connections::{NodeState, Shared},
+    geodata, listeners, mieru, naive, parse_speed, passwords, quic, rule_providers,
 };
 
 pub(super) struct Prepared {
@@ -19,6 +21,7 @@ pub(super) struct Prepared {
     pub router: Arc<Router>,
     pub fake_ip: Option<Arc<proxy_core::dns::FakeIp>>,
     pub listeners: Vec<(SocketAddr, Arc<NodeState>)>,
+    pub certificates: BTreeMap<String, acme::Lease>,
     pub refresh: Option<(Arc<GeoData>, geodata::Refresh)>,
     pub rules: (Arc<RuleSets>, Vec<rule_providers::Remote>),
 }
@@ -29,6 +32,7 @@ pub(super) async fn prepare(
     config: ProxyConfig,
     app_path: &Path,
     proxy: Option<reqwest::Proxy>,
+    acme: &acme::Manager,
 ) -> Result<Prepared> {
     let ProxyConfig {
         inbounds,
@@ -61,13 +65,32 @@ pub(super) async fn prepare(
         .into_iter()
         .map(|(name, spec)| (name, spec.tun.expect("validated TUN settings")))
         .collect();
+    let mut certificates = BTreeMap::new();
+    let scope = config_source::cache_directory(app_path, "acme", "local", source);
     let listeners = listeners
         .into_iter()
         .map(|(name, spec)| {
             let address = spec.listen.expect("validated socket listener");
             let label = format!("config_files.{source}/{name}");
-            let mut node = prepare_node(name, address, spec, &user_sets, Arc::clone(&router), base)
-                .with_context(|| format!("inbound {label}"))?;
+            let certificate = spec
+                .security
+                .acme()
+                .map(|request| acme.reserve(&scope, request, base))
+                .transpose()
+                .with_context(|| format!("inbound {label} ACME"))?;
+            let mut node = prepare_node(
+                name,
+                address,
+                spec,
+                &user_sets,
+                Arc::clone(&router),
+                base,
+                certificate.as_ref().map(acme::Lease::live),
+            )
+            .with_context(|| format!("inbound {label}"))?;
+            if let Some(certificate) = certificate {
+                certificates.insert(node.name.clone(), certificate);
+            }
             node.label = label;
             Ok((address, Arc::new(node)))
         })
@@ -81,6 +104,7 @@ pub(super) async fn prepare(
         router,
         fake_ip,
         listeners,
+        certificates,
         refresh: refresh.map(|refresh| (data, refresh)),
         rules,
     })
@@ -93,6 +117,7 @@ fn prepare_node(
     groups: &BTreeMap<String, UserSet>,
     router: Arc<Router>,
     base: &Path,
+    live: Option<&Arc<LiveCertificate>>,
 ) -> Result<NodeState> {
     ensure!(
         spec.protocol == Protocol::Vless || spec.decryption.is_none(),
@@ -221,6 +246,7 @@ fn prepare_node(
                 group,
                 &users,
                 base,
+                live,
             )?);
         }
         Protocol::Masque => {
@@ -240,6 +266,7 @@ fn prepare_node(
                 settings,
                 &spec.security,
                 base,
+                live,
             )?);
         }
         Protocol::Snell => {
@@ -284,7 +311,7 @@ fn prepare_node(
                 .as_deref()
                 .and_then(|key| groups.get(key).map(|set| &set.0))
                 .context("QUIC user_set is required")?;
-            quic = Some(quic::local_config(&spec, group, &users, base)?);
+            quic = Some(quic::local_config(&spec, group, &users, base, live)?);
         }
         Protocol::Trojan => {
             ensure!(
@@ -426,15 +453,16 @@ fn prepare_node(
             "protocol cannot use the QUIC transport"
         );
         Some(if xhttp_h3 {
-            proxy_core::protocol::quic::server_from_files(
+            proxy_core::protocol::quic::server_from_security(
                 &spec.security,
                 base,
+                live,
                 false,
                 proxy_config::Congestion::Cubic,
                 false,
             )?
         } else {
-            proxy_core::transport::quic::server_from_files(&spec.security, base)?
+            proxy_core::transport::quic::server_from_security(&spec.security, base, live)?
         })
     } else {
         None
@@ -444,12 +472,17 @@ fn prepare_node(
             || masque.as_ref().is_some_and(|server| server.http2)
         {
             let security = proxy_core::security::with_alpn(&spec.security, "h2");
-            Some(Ingress::new(Transport::Raw, &security, base)?)
+            Some(Ingress::with_certificate(
+                Transport::Raw,
+                &security,
+                base,
+                live,
+            )?)
         } else {
             None
         }
     } else if quic.is_none() && (quic_transport.is_none() || xhttp_h3) {
-        let mut ingress = Ingress::new(spec.transport, &spec.security, base)?;
+        let mut ingress = Ingress::with_certificate(spec.transport, &spec.security, base, live)?;
         if vision && vless_encryption.is_none() {
             ingress.enable_vision()?;
         }
@@ -481,4 +514,25 @@ fn prepare_node(
     }
     state.multiplex.update(spec.multiplex, &state.router);
     Ok(state)
+}
+
+pub(super) async fn run_acme(
+    address: SocketAddr,
+    node: Arc<NodeState>,
+    lease: acme::Lease,
+    shared: Arc<Shared>,
+) {
+    shared.acme.start(&lease);
+    let stop = shared.shutdown.child_token();
+    tokio::select! {
+        _ = stop.cancelled() => return,
+        _ = lease.ready() => {}
+    }
+    match listeners::Bound::bind(address, &node).await {
+        Ok(listener) => {
+            let (_sender, state) = tokio::sync::watch::channel(node);
+            listener.serve(state, shared, stop).await;
+        }
+        Err(error) => log::error!("bind {} on {address}: {error:#}", node.label),
+    }
 }

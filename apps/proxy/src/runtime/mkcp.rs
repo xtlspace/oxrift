@@ -17,7 +17,8 @@ pub(super) async fn serve(
     cancellation: CancellationToken,
 ) {
     let mut node = states.borrow_and_update().clone();
-    if let Ok(address) = socket.local_addr() {
+    let local = socket.local_addr().ok();
+    if let Some(address) = local {
         log::info!("{} listening on {address} (mKCP)", node.label);
     }
     let Some(mut listener) = node
@@ -53,7 +54,7 @@ pub(super) async fn serve(
                         let node = node.clone();
                         let shared = shared.clone();
                         let cancellation = cancellation.child_token();
-                        connections.spawn(async move {
+                        connections.spawn(proxy_core::network::outbound::received_on(local.map(|address| address.ip()), async move {
                             let Some(ingress) = &node.ingress else { return; };
                             let stream = tokio::select! {
                                 _ = cancellation.cancelled() => return,
@@ -64,7 +65,7 @@ pub(super) async fn serve(
                             if let Err(error) = connection(node, shared, stream, peer.into(), cancellation, permit, || {}).await {
                                     log::debug!("mKCP connection from {peer}: {error:#}");
                                 }
-                        });
+                        }));
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(error) => {

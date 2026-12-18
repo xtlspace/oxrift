@@ -8,7 +8,7 @@ use std::{
 use tokio::net::UdpSocket;
 
 pub const MAX_DATAGRAM: usize = 65_536;
-const BUFFER_SIZES: [usize; 3] = [512, 1024, 2048];
+const BUFFER_SIZES: [usize; 5] = [512, 1024, 2048, 4096, 8192];
 
 thread_local! {
     static RECEIVE: RefCell<Option<Box<[u8]>>> = const { RefCell::new(None) };

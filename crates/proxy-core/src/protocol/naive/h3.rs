@@ -136,7 +136,10 @@ pub(super) fn retire(error: &anyhow::Error) -> bool {
     )
 }
 
-pub(super) fn transport(client: bool) -> Arc<quinn::TransportConfig> {
+pub(super) fn transport(
+    client: bool,
+    controller: proxy_config::Congestion,
+) -> Arc<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
     transport
         .max_concurrent_bidi_streams((if client { 100 } else { STREAM_LIMIT }).into())
@@ -152,6 +155,7 @@ pub(super) fn transport(client: bool) -> Arc<quinn::TransportConfig> {
         .send_window(4 * 1024 * 1024)
         .datagram_receive_buffer_size(None)
         .datagram_send_buffer_size(0);
+    quic::set_congestion(&mut transport, false, controller);
     Arc::new(transport)
 }
 

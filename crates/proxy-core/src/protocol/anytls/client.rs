@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::{PaddingScheme, encode_target, password_key, send_authentication, session};
 use crate::{
     Stream,
+    network::source::{self, Source},
     protocol::{Destination, uot},
     transport::Egress,
 };
@@ -30,7 +31,7 @@ pub struct Client {
     padding: Arc<RwLock<Arc<PaddingScheme>>>,
 }
 
-type IdleSessions = Mutex<BTreeMap<u64, mpsc::Sender<Open>>>;
+type IdleSessions = Mutex<BTreeMap<(Source, u64), mpsc::Sender<Open>>>;
 
 pub(super) struct Open {
     pub target: Vec<u8>,
@@ -39,7 +40,7 @@ pub(super) struct Open {
 }
 
 pub(super) struct Lease {
-    id: u64,
+    key: (Source, u64),
     session: mpsc::Sender<Open>,
     idle: Weak<IdleSessions>,
 }
@@ -49,7 +50,7 @@ impl Lease {
         if let Some(idle) = self.idle.upgrade() {
             let mut idle = idle.lock().expect("AnyTLS pool lock poisoned");
             idle.retain(|_, session| !session.is_closed());
-            idle.insert(self.id, self.session);
+            idle.insert(self.key, self.session);
             if idle.len() > MAX_IDLE {
                 idle.pop_first();
             }
@@ -82,10 +83,15 @@ impl Client {
     }
 
     async fn open(&self, target: Vec<u8>) -> Result<Stream> {
+        let source = source::current();
         let reused = {
             let mut idle = self.idle.lock().expect("AnyTLS pool lock poisoned");
             idle.retain(|_, session| !session.is_closed());
-            idle.pop_last()
+            let key = idle
+                .range((source, 0)..=(source, u64::MAX))
+                .next_back()
+                .map(|(key, _)| *key);
+            key.and_then(|key| idle.remove_entry(&key))
         };
         if let Some((id, carrier)) = reused
             && let Ok(stream) = self.open_stream(id, carrier, target.clone()).await
@@ -96,7 +102,7 @@ impl Client {
         let mut stream = self.egress.connect(&self.server, self.port).await?;
         let settings = self.padding.read().expect("padding lock poisoned").clone();
         send_authentication(&mut stream, &self.password, &settings).await?;
-        let id = self.next_session.fetch_add(1, Ordering::Relaxed);
+        let id = (source, self.next_session.fetch_add(1, Ordering::Relaxed));
         let (send, requests) = mpsc::channel(1);
         let updated = self.padding.clone();
         tokio::spawn(async move {
@@ -107,13 +113,13 @@ impl Client {
 
     async fn open_stream(
         &self,
-        id: u64,
+        key: (Source, u64),
         carrier: mpsc::Sender<Open>,
         target: Vec<u8>,
     ) -> Result<Stream> {
         let (response, opened) = oneshot::channel();
         let lease = Lease {
-            id,
+            key,
             session: carrier.clone(),
             idle: Arc::downgrade(&self.idle),
         };

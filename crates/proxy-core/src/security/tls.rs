@@ -109,6 +109,7 @@ pub(crate) fn acceptor(
     security: &Security,
     transport: &Transport,
     base: &Path,
+    live: Option<&Arc<super::LiveCertificate>>,
 ) -> Result<Option<TlsAcceptor>> {
     match security {
         Security::None => Ok(None),
@@ -119,6 +120,9 @@ pub(crate) fn acceptor(
             alpn: configured,
             ..
         } => {
+            if let Some(live) = live {
+                return Ok(Some(accept_live(live, transport, configured)));
+            }
             let certificate_file = base.join(
                 certificate_file
                     .as_ref()
@@ -138,6 +142,22 @@ pub(crate) fn acceptor(
             )?))
         }
     }
+}
+
+pub(crate) fn accept_live(
+    live: &Arc<super::LiveCertificate>,
+    transport: &Transport,
+    configured: &[String],
+) -> TlsAcceptor {
+    let mut config = server_live(live);
+    config.alpn_protocols = alpn(configured, transport);
+    TlsAcceptor::from(Arc::new(config))
+}
+
+pub(crate) fn server_live(live: &Arc<super::LiveCertificate>) -> ServerConfig {
+    ServerConfig::builder()
+        .with_no_client_auth()
+        .with_cert_resolver(live.clone())
 }
 
 pub(crate) fn accept_pem(

@@ -58,13 +58,19 @@ pub struct Forward {
 }
 
 impl Server {
-    pub fn new(settings: MasqueInbound, security: &Security, base: &Path) -> Result<Self> {
+    pub fn new(
+        settings: MasqueInbound,
+        security: &Security,
+        base: &Path,
+        live: Option<&Arc<crate::security::LiveCertificate>>,
+    ) -> Result<Self> {
         let versions = Carrier::inbound(security)?;
         let http3 = if versions.http3 {
             let security = crate::security::tls::with_alpn(security, "h3");
-            let mut config = crate::protocol::quic::server_from_files(
+            let mut config = crate::protocol::quic::server_from_security(
                 &security,
                 base,
+                live,
                 false,
                 proxy_config::Congestion::Cubic,
                 false,
@@ -247,14 +253,14 @@ impl Forward {
                                     let budget = self.budget.clone();
                                     let connect = self.connect;
                                     let idle = self.idle;
-                                    flows.spawn(async move {
+                                    flows.spawn(crate::network::outbound::inherit_receiver(async move {
                                         let _permit = permit;
                                         timeout(connect, stream.ready()).await??;
                                         let mut stream = stream;
-                                        let mut remote = timeout(connect, router.connect(&inbound, source, &address(target))).await??;
+                                        let mut remote = router.tcp_ingress(&inbound,source,&budget,connect).open(&address(target),&mut stream,None).await?;
                                         relay::relay(&mut stream, &mut *remote, &budget, idle, None, |_, _| {}).await?;
                                         Ok(())
-                                    });
+                                    }));
                                 }
                                 input = Some(packet);
                             }
@@ -267,7 +273,7 @@ impl Forward {
                                     } else if udp.len() < MAX_UDP_FLOWS
                                         && let Ok(permit) = self.permits.clone().try_acquire_owned()
                                     {
-                                        let (queue, receive) = mpsc::channel(4);
+                                        let (queue, receive) = mpsc::channel(8);
                                         let _ = queue.try_send(payload);
                                         udp.insert(key, queue);
                                         let router = self.router.clone();
@@ -275,11 +281,12 @@ impl Forward {
                                         let connect = self.connect;
                                         let idle = self.idle;
                                         let write = pipe.write.clone();
-                                        flows.spawn(async move {
+                                        let budget=self.budget.clone();
+                                        flows.spawn(crate::network::outbound::inherit_receiver(async move {
                                             let _permit = permit;
-                                            let context = UdpFlow { router, inbound, source, target, connect, idle };
+                                            let context = UdpFlow { router, inbound, source, target, connect, idle,budget };
                                             context.run(receive, write).await
-                                        });
+                                        }));
                                     }
                                 }
                             }
@@ -297,6 +304,7 @@ impl Forward {
 }
 
 struct UdpFlow {
+    budget: BufferBudget,
     router: Arc<Router>,
     inbound: String,
     source: SocketAddr,
@@ -308,13 +316,29 @@ struct UdpFlow {
 impl UdpFlow {
     async fn run(
         self,
-        mut receive: mpsc::Receiver<Payload>,
+        receive: mpsc::Receiver<Payload>,
         write: mpsc::Sender<Capsule>,
     ) -> Result<()> {
         let destination = address(self.target);
+        let (mut receive, found) = self
+            .router
+            .udp_packets(
+                &self.inbound,
+                &destination,
+                receive,
+                |p| &p.data,
+                &self.budget,
+            )
+            .await;
         let mut remote = timeout(
             self.connect,
-            self.router.udp(&self.inbound, self.source, &destination),
+            self.router.udp_tunnel(
+                &self.inbound,
+                self.source,
+                &destination,
+                found.as_ref(),
+                None,
+            ),
         )
         .await??;
         loop {

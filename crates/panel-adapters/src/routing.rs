@@ -8,6 +8,12 @@ use serde::{Deserialize, Deserializer, de};
 
 use crate::RoutingPolicy;
 
+pub(super) const FORMATS: &[(&str, &str)] = &[
+    ("routing_format", "oxrift-v1"),
+    ("dns_format", "oxrift-v1"),
+    ("geodata_format", "oxrift-v2"),
+];
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NativeRouting {

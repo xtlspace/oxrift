@@ -4,10 +4,11 @@ use anyhow::Result;
 use proxy_core::{
     protocol::{
         Destination,
-        datagram::{DatagramBuffer, DatagramLink, MAX_DATAGRAM},
+        datagram::{BURST_PACKETS, DatagramBuffer, MAX_DATAGRAM},
         shadowsocks::{PacketWindow, ServerDatagram, UdpReply, UdpServer},
     },
     relay::Flow,
+    routing::{UdpPackets, UdpTunnel},
     users::Session,
 };
 use tokio::{
@@ -78,6 +79,7 @@ pub async fn serve(
     shared: Arc<Shared>,
     shutdown: CancellationToken,
 ) {
+    let origin = server.local_addr().ok().map(|address| address.ip());
     let mut server = server;
     let mut node = states.borrow_and_update().clone();
     if let Some(current) = &node.shadowsocks {
@@ -153,14 +155,7 @@ pub async fn serve(
         let Ok(connection) = shared.permits.clone().try_acquire_owned() else {
             continue;
         };
-        let Ok(session) = packet
-            .user
-            .map(|id| node.users.connect_exact(id, packet.peer.ip()))
-            .transpose()
-        else {
-            continue;
-        };
-        let (sender, receiver) = mpsc::channel(4);
+        let (sender, receiver) = mpsc::channel(BURST_PACKETS);
         if sender.try_send(payload).is_err() {
             continue;
         }
@@ -170,14 +165,44 @@ pub async fn serve(
         peers.insert(key, sender);
         let shutdown = shutdown.clone();
         let timeout = shared.connect;
+        let budget = shared.budget.clone();
         let router = node.router.clone();
         let inbound = node.name.clone();
+        let users = node.users.clone();
         jobs.spawn(async move {
             let _connection = connection;
+            let session = match packet.user {
+                Some(id) => tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    result = users.connect_managed(id, packet.peer.ip(), true) => {
+                        let Ok(session) = result else { return; };
+                        Some(session)
+                    }
+                },
+                None => None,
+            };
             let result = async {
+                let (receiver, found) = router
+                    .udp_packets(
+                        &inbound,
+                        &packet.destination,
+                        receiver,
+                        |p| &p.bytes,
+                        &budget,
+                    )
+                    .await;
                 let link = tokio::time::timeout(
                     timeout,
-                    router.udp(&inbound, packet.peer, &packet.destination),
+                    proxy_core::network::outbound::received_on(
+                        origin,
+                        router.udp_tunnel(
+                            &inbound,
+                            packet.peer,
+                            &packet.destination,
+                            found.as_ref(),
+                            None,
+                        ),
+                    ),
                 )
                 .await??;
                 drop(router);
@@ -203,9 +228,9 @@ pub async fn serve(
 async fn associate(
     mut reply: UdpReply,
     destination: &Destination,
-    mut packets: mpsc::Receiver<Packet>,
+    mut packets: UdpPackets<Packet>,
     session: Option<&Session>,
-    mut link: DatagramLink,
+    mut link: UdpTunnel,
 ) -> Result<()> {
     let idle = sleep(IDLE_LIMIT);
     tokio::pin!(idle);
@@ -214,9 +239,16 @@ async fn associate(
             _ = &mut idle => return Ok(()),
             packet = packets.recv() => {
                 let Some(packet) = packet else { return Ok(()); };
-                if let Some(rate) = session.and_then(Session::rate) { rate.wait(packet.bytes.len()).await; }
-                link.send(destination, &packet.bytes).await?;
-                if let Some(session) = session { session.count(Flow::Upload, packet.bytes.len()); }
+                let count = |size| {
+                    if let Some(session) = session { session.count(Flow::Upload, size); }
+                };
+                if let Some(rate) = session.and_then(Session::rate) {
+                    rate.wait(packet.bytes.len()).await;
+                    link.send(destination, &packet.bytes).await?;
+                    count(packet.bytes.len());
+                } else {
+                    packets.send_ready(packet, &mut link, destination, |p| &p.bytes, count).await?;
+                }
             }
             packet = link.receive_from() => {
                 let (packet, source) = packet?;

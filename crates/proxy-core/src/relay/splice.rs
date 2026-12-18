@@ -11,7 +11,7 @@ use tokio::{io::Interest, net::TcpStream, sync::OwnedSemaphorePermit};
 
 use crate::{protocol::vless::vision, transport::ProxyIo};
 
-use super::{BufferBudget, CHUNK, Direction, Flow, Prefixed, Queued, drive};
+use super::{BufferBudget, CHUNK, Direction, Flow, Prefixed, Queued, RAW_CHUNK, drive};
 
 const START_AFTER: usize = 4 * CHUNK;
 
@@ -20,7 +20,7 @@ pub(super) async fn relay(
     outbound: &mut dyn ProxyIo,
     budget: &BufferBudget,
     idle: Duration,
-    count: impl FnMut(Flow, usize),
+    count: impl FnMut(usize, usize),
 ) -> io::Result<()> {
     let mut upload = Transfer::new(budget);
     let mut download = Transfer::new(budget);
@@ -149,8 +149,14 @@ impl Pipe {
             return None;
         }
         let [output, input] = descriptors.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
-        // Limit both kernel pipe memory and the bytes handled per readiness poll.
-        unsafe { libc::fcntl(input.as_raw_fd(), libc::F_SETPIPE_SZ, CHUNK as libc::c_int) };
+        // The kernel may refuse or round the resize. Charge the actual pipe capacity.
+        unsafe {
+            libc::fcntl(
+                input.as_raw_fd(),
+                libc::F_SETPIPE_SZ,
+                RAW_CHUNK as libc::c_int,
+            )
+        };
         let capacity =
             usize::try_from(unsafe { libc::fcntl(input.as_raw_fd(), libc::F_GETPIPE_SZ) }).ok()?;
         let units = capacity.div_ceil(CHUNK).max(1) as u32;
@@ -172,19 +178,20 @@ impl Pipe {
         to: &TcpStream,
     ) -> Poll<io::Result<Progress>> {
         while self.pending == 0 {
-            ready!(from.poll_read_ready(cx))?;
             match from.try_io(Interest::READABLE, || {
-                transfer(from.as_raw_fd(), self.input.as_raw_fd(), CHUNK)
+                transfer(from.as_raw_fd(), self.input.as_raw_fd(), RAW_CHUNK)
             }) {
                 Ok(0) => return Poll::Ready(Ok(Progress::Eof)),
                 Ok(bytes) => self.pending = bytes,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    ready!(from.poll_read_ready(cx))?;
+                    continue;
+                }
                 Err(error) if unsupported(&error) => return Poll::Ready(Ok(Progress::Unsupported)),
                 Err(error) => return Poll::Ready(Err(error)),
             }
         }
         loop {
-            ready!(to.poll_write_ready(cx))?;
             match to.try_io(Interest::WRITABLE, || {
                 transfer(self.output.as_raw_fd(), to.as_raw_fd(), self.pending)
             }) {
@@ -193,7 +200,10 @@ impl Pipe {
                     self.pending -= bytes;
                     return Poll::Ready(Ok(Progress::Bytes(bytes)));
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    ready!(to.poll_write_ready(cx))?;
+                    continue;
+                }
                 Err(error) if unsupported(&error) => return Poll::Ready(Ok(Progress::Unsupported)),
                 Err(error) => return Poll::Ready(Err(error)),
             }
@@ -221,7 +231,7 @@ impl Pipe {
             offset += read;
         }
         Ok(Some(Queued {
-            data,
+            data: data.into(),
             offset: 0,
             _permit: self.budget,
             delayed: false,

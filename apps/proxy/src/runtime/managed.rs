@@ -1,6 +1,13 @@
 mod certificates;
+mod listener_tasks;
 mod policy;
+mod ppanel;
 mod reporting;
+mod sources;
+mod system_status;
+mod xbnode;
+
+pub(super) use sources::Sources;
 
 use std::{
     borrow::Cow,
@@ -15,13 +22,17 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use panel_adapters::{Node, NodeProtocol, NodeSecurity, Panel, TlsIdentity, Update};
 use proxy_config::Protocol;
 use proxy_core::{
-    protocol::shadowsocks::UdpServer, routing::Router, transport::Ingress, users::Users,
+    protocol::shadowsocks::UdpServer,
+    routing::Router,
+    transport::Ingress,
+    users::{DeviceAdmission, Users},
 };
 use tokio::{sync::watch, task::JoinHandle, time::sleep};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
+    acme,
     connections::{NodeState, Shared},
     datagrams,
     listeners::{self, SocketKind},
@@ -35,9 +46,18 @@ pub struct Binding {
     pub proxy: Option<reqwest::Proxy>,
     pub traffic_cache: PathBuf,
     pub certificate_dir: PathBuf,
+    pub acme_scope: PathBuf,
     pub adapter: Arc<dyn Panel>,
     pub id: u64,
     pub max_staleness: Duration,
+    pub admission: Option<Arc<dyn DeviceAdmission>>,
+    pub applied: Option<Arc<Mutex<Applied>>>,
+}
+
+#[derive(Default)]
+pub(super) struct Applied {
+    ready: bool,
+    pin: Option<String>,
 }
 
 pub(super) fn traffic_cache(app: &Path, binding: &str, url: &str) -> PathBuf {
@@ -70,17 +90,21 @@ struct Running {
     state: watch::Sender<Arc<NodeState>>,
     endpoint: Option<quinn::Endpoint>,
     cancellation: CancellationToken,
-    task: JoinHandle<()>,
+    tasks: listener_tasks::Tasks,
     udp: Option<(CancellationToken, JoinHandle<()>)>,
     config: Node,
+    _certificate: Option<acme::Lease>,
 }
 
 #[derive(Default)]
 struct SyncState {
+    limited: bool,
     node_tag: Option<String>,
     user_tag: Option<String>,
     running: Option<Running>,
     geodata: policy::Geodata,
+    pending_certificate: Option<acme::Lease>,
+    waiting_certificate: bool,
 }
 
 #[derive(Default)]
@@ -89,8 +113,16 @@ struct Accounts {
     password_overrides: Arc<HashMap<Uuid, String>>,
 }
 
-pub(super) async fn run(binding: Binding, shared: Arc<Shared>) {
-    let users = Arc::new(Users::managed());
+async fn run(
+    binding: Binding,
+    shared: Arc<Shared>,
+    stop: CancellationToken,
+    refresh: Option<Arc<tokio::sync::Notify>>,
+) {
+    let users = Arc::new(
+        Users::managed(binding.adapter.report_short_connections())
+            .with_device_admission(binding.admission.clone()),
+    );
     let mut accounts = Accounts {
         users: users.clone(),
         ..Default::default()
@@ -108,7 +140,7 @@ pub(super) async fn run(binding: Binding, shared: Arc<Shared>) {
     let mut pull_interval = Duration::from_secs(5);
     loop {
         let update = tokio::select! {
-            _ = shared.shutdown.cancelled() => break,
+            _ = stop.cancelled() => break,
             result = sync(&binding, &shared, &mut accounts, &last_sync, &mut state) => result
         };
         state.geodata.release_unused();
@@ -128,15 +160,29 @@ pub(super) async fn run(binding: Binding, shared: Arc<Shared>) {
             Err(error) => log::warn!("{}: {error:#}", binding.name),
         }
         tokio::select! {
-            _ = shared.shutdown.cancelled() => break,
-            _ = sleep(pull_interval) => {}
+            _ = stop.cancelled() => break,
+            _ = sleep(pull_interval) => {},
+            _ = async {
+                if let Some(certificate) = &state.pending_certificate {
+                    certificate.ready().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if state.waiting_certificate => {},
+            _ = async {
+                if let Some(refresh) = &refresh {
+                    refresh.notified().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
         }
     }
 
     state.geodata.stop().await;
     if let Some(running) = state.running {
         running.cancellation.cancel();
-        let _ = running.task.await;
+        running.tasks.join().await;
         if let Some((_, task)) = running.udp {
             let _ = task.await;
         }
@@ -153,11 +199,15 @@ async fn sync(
     state: &mut SyncState,
 ) -> Result<Option<(Duration, Duration, u64)>> {
     let SyncState {
+        limited,
         node_tag,
         user_tag,
         running,
         geodata,
+        pending_certificate,
+        waiting_certificate,
     } = state;
+    *waiting_certificate = false;
     let (node, user_update) = tokio::join!(
         binding.adapter.node(binding.id, node_tag.as_deref()),
         binding.adapter.users(binding.id, user_tag.as_deref())
@@ -166,7 +216,11 @@ async fn sync(
         let changed = match user_update? {
             Update::Changed { value, etag } => {
                 let registry = accounts.users.clone();
-                tokio::task::spawn_blocking(move || registry.replace(value.specs)).await??;
+                *limited = tokio::task::spawn_blocking(move || {
+                    let limited = value.specs.iter().any(|s| s.device_limit != 0);
+                    registry.replace(value.specs).map(|()| limited)
+                })
+                .await??;
                 accounts.password_overrides = Arc::new(value.password_overrides);
                 *user_tag = etag;
                 true
@@ -177,12 +231,37 @@ async fn sync(
         Ok::<_, anyhow::Error>(changed)
     }
     .await;
+    let current = match &node {
+        Ok(Update::Changed { value, .. }) => Some(value),
+        _ => running.as_ref().map(|r| &r.config),
+    };
+    if *limited
+        && let Some(config) = current
+        && let Some(fetch) = binding
+            .adapter
+            .device_counts(binding.id, config.pull_interval)
+    {
+        match fetch.await {
+            Ok(counts) => accounts.users.update_device_counts(counts),
+            Err(error) => log::warn!("{}: device counts: {error:#}", binding.name),
+        }
+    }
     let node_result = match node {
         Ok(Update::Changed {
             value: mut node,
             etag,
         }) if running.is_some() || user_result.is_ok() => {
             async {
+                if let Some(lease) = certificate(binding, shared, &node)? {
+                    *waiting_certificate = !lease.is_ready();
+                    *pending_certificate = Some(lease);
+                    if *waiting_certificate {
+                        return Ok(None);
+                    }
+                } else {
+                    *pending_certificate = None;
+                }
+                let minimum = node.online_min_bytes;
                 let intervals = (
                     node.pull_interval,
                     node.push_interval,
@@ -196,10 +275,12 @@ async fn sync(
                     )
                     .await?;
                 apply(binding, shared, accounts, last_sync, running, node, router).await?;
+                accounts.users.set_online_min_bytes(minimum);
                 if let Some(change) = geo_change {
                     geodata.activate(change, &shared.shutdown).await;
                 }
                 *node_tag = etag;
+                *pending_certificate = None;
                 Ok(Some(intervals))
             }
             .await
@@ -215,6 +296,7 @@ async fn sync(
             NodeProtocol::Shadowsocks2022 { .. }
                 | NodeProtocol::ShadowsocksAead { .. }
                 | NodeProtocol::Anytls { .. }
+                | NodeProtocol::Naive { .. }
                 | NodeProtocol::Trojan
                 | NodeProtocol::Vmess
                 | NodeProtocol::Mieru(_)
@@ -237,6 +319,17 @@ async fn sync(
     node_result
 }
 
+fn certificate(binding: &Binding, shared: &Shared, node: &Node) -> Result<Option<acme::Lease>> {
+    let NodeSecurity::Tls(TlsIdentity::Acme(request)) = &node.security else {
+        return Ok(None);
+    };
+    let lease = shared
+        .acme
+        .reserve(&binding.acme_scope, request, Path::new("."))?;
+    shared.acme.start(&lease);
+    Ok(Some(lease))
+}
+
 async fn apply(
     binding: &Binding,
     shared: &Arc<Shared>,
@@ -247,6 +340,8 @@ async fn apply(
     router: Arc<Router>,
 ) -> Result<()> {
     let users = &accounts.users;
+    let certificate = certificate(binding, shared, &node)?;
+    let live = certificate.as_ref().map(acme::Lease::live);
     let tls = match &node.security {
         NodeSecurity::Tls(TlsIdentity::Pem(pem)) => Some(Cow::Borrowed(pem)),
         NodeSecurity::Tls(TlsIdentity::SelfSigned { server_names }) => {
@@ -261,7 +356,37 @@ async fn apply(
         }
         _ => None,
     };
-    let quic = quic::panel_config(&node.protocol, tls.as_deref())?;
+    let restricted = if let Some(names) = &node.allowed_sni {
+        let resolver = if let Some(live) = live {
+            live.restricted(names)?
+        } else {
+            let pem = tls.as_deref().context("SNI filtering requires TLS")?;
+            proxy_core::security::LiveCertificate::from_pem(&pem.certificate, &pem.private_key)?
+                .restricted(names)?
+        };
+        Some(Arc::new(resolver))
+    } else {
+        None
+    };
+    let live = restricted.as_ref().or(live);
+    let pin = if binding.applied.is_some()
+        && matches!(
+            node.security,
+            NodeSecurity::Tls(TlsIdentity::SelfSigned { .. })
+        ) {
+        tls.as_ref()
+            .map(|identity| certificates::fingerprint(&identity.certificate))
+            .transpose()?
+    } else {
+        None
+    };
+    let applied = || {
+        if let Some(result) = &binding.applied {
+            *result.lock().expect("listener activation lock poisoned") =
+                Applied { ready: true, pin };
+        }
+    };
+    let quic = quic::panel_config(&node.protocol, tls.as_deref(), live)?;
     let xhttp_h3 = node.transport.is_xhttp_h3();
     let quic_transport = if matches!(node.transport, proxy_config::Transport::Quic) || xhttp_h3 {
         ensure!(
@@ -271,31 +396,75 @@ async fn apply(
             ),
             "protocol cannot use managed QUIC transport"
         );
-        let pem = tls
-            .as_deref()
-            .context("managed QUIC transport requires TLS")?;
-        Some(if xhttp_h3 {
-            proxy_core::protocol::quic::server_config(
-                pem.certificate.as_bytes(),
-                pem.private_key.as_bytes(),
+        Some(match (xhttp_h3, live) {
+            (true, Some(live)) => proxy_core::protocol::quic::server_live(
+                live,
                 &[],
                 false,
                 proxy_config::Congestion::Cubic,
                 false,
-            )?
-        } else {
-            proxy_core::transport::quic::server_with_pem(&pem.certificate, &pem.private_key)?
+            )?,
+            (false, Some(live)) => proxy_core::transport::quic::server_with_live(live)?,
+            (h3, None) => {
+                let pem = tls
+                    .as_deref()
+                    .context("managed QUIC transport requires TLS")?;
+                if h3 {
+                    proxy_core::protocol::quic::server_config(
+                        pem.certificate.as_bytes(),
+                        pem.private_key.as_bytes(),
+                        &[],
+                        false,
+                        proxy_config::Congestion::Cubic,
+                        false,
+                    )?
+                } else {
+                    proxy_core::transport::quic::server_with_pem(
+                        &pem.certificate,
+                        &pem.private_key,
+                    )?
+                }
+            }
         })
     } else {
         None
     };
-    let mut ingress = if quic.is_some() || (quic_transport.is_some() && !xhttp_h3) {
+    let naive = if let NodeProtocol::Naive { http2, http3 } = node.protocol {
+        Some(super::naive::managed(
+            http2,
+            http3,
+            tls.as_deref(),
+            live,
+            accounts.password_overrides.clone(),
+        )?)
+    } else {
+        None
+    };
+    let alpn = if naive.is_some() {
+        vec!["h2".to_owned()]
+    } else {
+        Vec::new()
+    };
+    let mut ingress = if quic.is_some()
+        || (quic_transport.is_some() && !xhttp_h3)
+        || naive.as_ref().is_some_and(|s| !s.http2)
+    {
         None
     } else {
         Some(match &node.security {
+            NodeSecurity::Tls(_) if live.is_some() => Ingress::with_live(
+                node.transport.clone(),
+                live.context("missing managed ACME certificate")?,
+                &alpn,
+            )?,
             NodeSecurity::Tls(_) => {
                 let pem = tls.as_deref().context("managed TLS identity is missing")?;
-                Ingress::with_pem(node.transport.clone(), &pem.certificate, &pem.private_key)?
+                Ingress::with_pem(
+                    node.transport.clone(),
+                    &pem.certificate,
+                    &pem.private_key,
+                    &alpn,
+                )?
             }
             NodeSecurity::Reality {
                 target,
@@ -316,6 +485,25 @@ async fn apply(
             )?,
         })
     };
+    if node.forwarding.missing_trusted_proxies() {
+        log::warn!(
+            "{}: ignoring trusted_x_forwarded_for without trusted_proxies",
+            binding.name
+        );
+    }
+    if node.forwarding.requires_tcp() {
+        ensure!(
+            quic.is_none()
+                && quic_transport.is_none()
+                && !matches!(node.transport, proxy_config::Transport::Mkcp(_))
+                && !matches!(&node.protocol, NodeProtocol::Mieru(m) if m.network == proxy_config::MieruNetwork::Udp)
+                && ingress.is_some(),
+            "acceptProxyProtocol requires a TCP listener"
+        );
+    }
+    if let Some(ingress) = &mut ingress {
+        ingress.set_forwarding(node.forwarding.clone());
+    }
     let anytls = match &node.protocol {
         NodeProtocol::Anytls { padding_scheme } => Some(super::anytls::InboundConfig::managed(
             users,
@@ -347,6 +535,7 @@ async fn apply(
         _ => None,
     };
     let (protocol, shadowsocks, vless_encryption) = match &node.protocol {
+        NodeProtocol::Naive { .. } => (Protocol::Naive, None, None),
         NodeProtocol::Mieru(_) => (Protocol::Mieru, None, None),
         NodeProtocol::Vmess => (Protocol::Vmess, None, None),
         NodeProtocol::Trojan => (Protocol::Trojan, None, None),
@@ -428,7 +617,7 @@ async fn apply(
         vmess,
         snell: None,
         masque: None,
-        naive: None,
+        naive,
         mieru,
         users: users.clone(),
         router,
@@ -441,6 +630,17 @@ async fn apply(
         credentials: None,
         staleness: Some((last_sync.clone(), binding.max_staleness)),
     };
+    if let Some(current) = running.as_mut()
+        && current.addr == node.listen
+        && matches!(current.config.protocol, NodeProtocol::Naive { .. })
+        && state.naive.is_some()
+    {
+        current.update_naive(state, shared).await?;
+        current.config = node;
+        current._certificate = certificate;
+        applied();
+        return Ok(());
+    }
     if let Some(current) = running.as_mut().filter(|current| {
         current.addr == node.listen
             && SocketKind::for_node(&current.state.borrow()) == SocketKind::for_node(&state)
@@ -486,6 +686,8 @@ async fn apply(
             let _ = task.await;
         }
         current.config = node;
+        current._certificate = certificate;
+        applied();
         return Ok(());
     }
     let listener = listeners::Bound::bind(node.listen, &state)
@@ -499,18 +701,20 @@ async fn apply(
     let (updates, rx) = watch::channel(Arc::new(state));
     let cancellation = shared.shutdown.child_token();
     let udp = udp.map(|server| spawn_shadowsocks_udp(server, &updates, shared, &cancellation));
-    let task = tokio::spawn(listener.serve(rx, shared.clone(), cancellation.clone()));
+    let tasks = listener_tasks::Tasks::start(listener, rx, shared, &cancellation);
     if let Some(previous) = running.replace(Running {
         addr: node.listen,
         state: updates,
         endpoint,
-        task,
+        tasks,
         udp,
         cancellation,
         config: node,
+        _certificate: certificate,
     }) {
         previous.cancellation.cancel();
     }
+    applied();
     Ok(())
 }
 

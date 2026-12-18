@@ -2,6 +2,8 @@
 
 REALITY 配置放在入站或出站的 `security` 下，`type` 填写 `reality`。VLESS 可搭配 [RAW](../transports/raw.md)、[gRPC](../transports/grpc.md) 或 [XHTTP 的 HTTP/2 模式](../transports/xhttp.md#http-版本)。
 
+[AnyTLS 入站](../inbounds/anytls.md)和[出站](../outbounds/anytls.md)使用原生 TCP，可直接搭配 REALITY。
+
 ## 入站
 
 ```yaml

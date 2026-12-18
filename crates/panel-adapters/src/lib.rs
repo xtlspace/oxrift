@@ -1,4 +1,11 @@
+mod acme;
+mod http;
+mod node;
+pub mod ppanel;
+mod routing;
+mod users;
 mod v2node;
+mod xbnode;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -17,6 +24,7 @@ use proxy_core::users::UserSpec;
 use uuid::Uuid;
 
 pub use v2node::V2Node;
+pub use xbnode::{MachineNodes, MachineStatus, Usage, Xboard, XboardEvent};
 
 pub enum Update<T> {
     Unchanged,
@@ -34,6 +42,9 @@ pub struct Node {
     pub pull_interval: Duration,
     pub push_interval: Duration,
     pub report_min_bytes: u64,
+    pub online_min_bytes: u64,
+    pub forwarding: proxy_core::transport::Forwarding,
+    pub allowed_sni: Option<Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -52,6 +63,7 @@ pub struct PemIdentity {
 
 #[derive(Clone)]
 pub enum TlsIdentity {
+    Acme(proxy_config::AcmeRequest),
     Pem(PemIdentity),
     SelfSigned { server_names: Vec<String> },
 }
@@ -84,6 +96,10 @@ pub enum NodeProtocol {
         obfs: Option<String>,
     },
     Tuic(TuicInbound),
+    Naive {
+        http2: bool,
+        http3: Option<proxy_config::Congestion>,
+    },
     Anytls {
         padding_scheme: Option<String>,
     },
@@ -117,5 +133,27 @@ pub trait Panel: Send + Sync {
         id: u64,
         data: &'a BTreeMap<u64, [u64; 2]>,
     ) -> PanelFuture<'a, (), TrafficError>;
+    fn report_short_connections(&self) -> bool {
+        false
+    }
+
+    fn device_counts(
+        &self,
+        _id: u64,
+        _interval: Duration,
+    ) -> Option<PanelFuture<'_, std::sync::Arc<proxy_core::users::DeviceCounts>>> {
+        None
+    }
+    fn traffic_limits(&self) -> Option<(usize, u64)> {
+        None
+    }
+
+    fn spool_traffic<'a>(
+        &'a self,
+        _data: &'a BTreeMap<u64, [u64; 2]>,
+    ) -> Option<PanelFuture<'a, ()>> {
+        None
+    }
+
     fn online<'a>(&'a self, id: u64, data: &'a BTreeMap<u64, Vec<IpAddr>>) -> PanelFuture<'a, ()>;
 }

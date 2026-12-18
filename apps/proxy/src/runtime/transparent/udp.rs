@@ -115,10 +115,10 @@ pub(in crate::runtime) async fn serve(
         flows.insert(key, send);
         let node = Arc::clone(&node);
         let shared = Arc::clone(&shared);
-        tasks.spawn(async move {
+        tasks.spawn(outbound::received_on(Some(listener.ip()), async move {
             let _permit = permit;
             forward(&node, &shared, client, original, messages).await
-        });
+        }));
     }
 }
 
@@ -133,15 +133,32 @@ async fn forward(
         host: Host::Ip(origin.ip()),
         port: origin.port(),
     };
-    let mut outbound_link = timeout(
+    let (pending, sniffed) =
+        if let Some(sniffer) = node.router.sniffer(&node.name, &destination, origin.ip()) {
+            sniffer
+                .udp(
+                    &mut messages,
+                    |packet| &packet.data,
+                    destination.port,
+                    &shared.budget,
+                )
+                .await
+        } else {
+            (Vec::new(), None)
+        };
+    let (mut outbound_link, destination) = timeout(
         shared.connect,
-        node.router.udp(&node.name, client, &destination),
+        node.router
+            .udp_sniffed(&node.name, client, destination, None, sniffed.as_ref()),
     )
     .await??;
     let reply = transparent_socket(origin, Type::DGRAM, socket2::Protocol::UDP, true)?;
     outbound::mark_socket(&SockRef::from(&reply), client.ip())?;
     reply.connect(&client.into())?;
     let reply = UdpSocket::from_std(reply.into())?;
+    for packet in pending {
+        timeout(shared.idle, outbound_link.send(&destination, &packet.data)).await??;
+    }
     loop {
         let activity = timeout(shared.idle, async {
             tokio::select! {

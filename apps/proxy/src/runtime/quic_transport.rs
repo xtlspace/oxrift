@@ -13,7 +13,8 @@ pub(super) async fn serve(
     shared: Arc<Shared>,
     cancellation: CancellationToken,
 ) {
-    if let Ok(address) = endpoint.local_addr() {
+    let listen = endpoint.local_addr().ok();
+    if let Some(address) = listen {
         log::info!("{} listening on {address} (QUIC)", states.borrow().label);
     }
     let mut carriers = JoinSet::new();
@@ -50,7 +51,9 @@ pub(super) async fn serve(
                                 let shared = shared.clone();
                                 let cancellation = cancellation.clone();
                                 let peer = conn.remote_address();
-                                tasks.spawn(async move {
+                                let peer = node.ingress.as_ref().map_or(peer, |i| i.client_addr(peer, &stream.headers));
+                                drop(stream.headers);
+                                tasks.spawn(proxy_core::network::outbound::received_on(conn.local_ip().or_else(|| listen.map(|address| address.ip())), async move {
                                     let on_auth = move || {
                                         if let Some(authenticate) = stream.authenticate {
                                             authenticate();
@@ -59,7 +62,7 @@ pub(super) async fn serve(
                                     if let Err(error) = connection(node, shared.clone(), stream.stream, peer.into(), cancellation, permit, on_auth).await {
                                         log::debug!("QUIC stream from {peer}: {error:#}");
                                     }
-                                });
+                                }));
                             }
                         }
                     }
@@ -82,6 +85,7 @@ async fn accept(
     }
     let (send, receive) = conn.accept_bi().await.ok()?;
     Some(IncomingStream {
+        headers: Default::default(),
         stream: Box::new(StreamPair(send, receive)),
         authenticate: None,
     })

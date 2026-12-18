@@ -67,7 +67,8 @@ pub(super) async fn serve(
     shared: Arc<Shared>,
     cancellation: CancellationToken,
 ) {
-    if let Ok(address) = endpoint.local_addr() {
+    let listen = endpoint.local_addr().ok();
+    if let Some(address) = listen {
         log::info!("{} listening on {address} (QUIC)", states.borrow().label);
     }
     let mut tasks = JoinSet::new();
@@ -96,7 +97,7 @@ pub(super) async fn serve(
                                 Ok::<_, anyhow::Error>((connection, authenticated))
                             }).await??;
                             drop(handshake);
-                            carrier_loop(connection, authenticated, states, &shared).await
+                            proxy_core::network::outbound::received_on(connection.local_ip().or_else(|| listen.map(|address| address.ip())), carrier_loop(connection, authenticated, states, &shared)).await
                         } => result,
                     };
                     if let Err(error) = result {
@@ -134,11 +135,11 @@ async fn authenticate(connection: &Connection, node: &NodeState) -> Result<Authe
         Authentication::Hysteria2 { managed, bandwidth } => {
             let (http, user) = hysteria2::server_auth(connection, *bandwidth, |password| {
                 let id = if *managed {
-                    password.parse().ok()?
+                    password.parse().ok()
                 } else {
-                    password_id(password)
+                    Some(password_id(password))
                 };
-                node.users.connect_exact(id, ip).ok()
+                async move { node.users.connect_managed(id?, ip, true).await.ok() }
             })
             .await?;
             (Wire::Hysteria2, user, Some(http))
@@ -158,7 +159,7 @@ async fn authenticate(connection: &Connection, node: &NodeState) -> Result<Authe
                             token,
                         )?;
                     }
-                    let session = node.users.connect_exact(uuid, ip)?;
+                    let session = node.users.connect_managed(uuid, ip, true).await?;
                     break (Wire::Tuic, session, None);
                 }
                 command if pending.len() < MAX_PENDING_AUTH_DATAGRAMS => pending.push_back(command),
@@ -248,12 +249,12 @@ async fn carrier_loop(
                 let node = node.clone();
                 let shared = shared.clone();
                 let session = session.clone();
-                tasks.spawn(async move {
+                tasks.spawn(proxy_core::network::outbound::inherit_receiver(async move {
                     let _permit = permit;
                     if let Err(error) = tcp(wire, send, recv, &node, &shared, &session, peer).await {
                         log::debug!("{} QUIC stream: {error:#}", node.label);
                     }
-                });
+                }));
             }
             datagram = connection.read_datagram() => {
                 udp.receive(datagram?, UdpRelayMode::Native, &connection, &node, shared, &session);
@@ -302,23 +303,22 @@ async fn tcp(
         }
     };
     let destination = timeout(shared.handshake, request).await??;
-    let target = timeout(
-        shared.connect,
-        node.router.connect(&node.name, peer, &destination),
-    )
-    .await;
+    let target = timeout(shared.connect, node.tcp(shared, peer).prepare(&destination)).await;
     if matches!(wire, Wire::Hysteria2) {
         hysteria2::write_response(&mut send, matches!(target, Ok(Ok(_)))).await?;
     }
-    let mut target = target??;
     let mut stream = StreamPair(send, recv);
+    let mut target = node
+        .tcp(shared, peer)
+        .finish(target??, &mut stream, Some(session))
+        .await?;
     relay::relay(
         &mut stream,
         &mut *target,
         &shared.budget,
         shared.idle,
         session.rate(),
-        |flow, size| session.count(flow, size),
+        |up, down| session.count_transfer(up, down),
     )
     .await?;
     Ok(())

@@ -22,6 +22,8 @@ const MAX_HEADERS: usize = 64;
 pub(super) async fn accept(
     mut stream: Stream,
     settings: &proxy_config::HttpUpgrade,
+    forwarding: &super::Forwarding,
+    peer: &mut std::net::SocketAddr,
 ) -> Result<Stream> {
     let mut head = Head::default();
     let end = poll_fn(|cx| head.poll(&mut stream, cx)).await?;
@@ -64,6 +66,16 @@ pub(super) async fn accept(
                 && header(request.headers, "content-length").is_none_or(|value| value == b"0"),
             "HTTPUpgrade does not accept an HTTP request body"
         );
+        if forwarding.uses_headers(peer.ip()) {
+            let mut fields = http::HeaderMap::new();
+            for field in request.headers.iter() {
+                fields.append(
+                    http::HeaderName::from_bytes(field.name.as_bytes())?,
+                    http::HeaderValue::from_bytes(field.value)?,
+                );
+            }
+            *peer = forwarding.client(*peer, &fields);
+        }
         let mut response = String::from(
             "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n",
         );

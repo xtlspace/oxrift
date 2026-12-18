@@ -6,6 +6,8 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
+futures-util.workspace = true
 proxy-config = { path = "../proxy-config" }
 proxy-core = { path = "../proxy-core" }
 reqwest.workspace = true
@@ -13,4 +15,5 @@ rmp-serde.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 uuid.workspace = true

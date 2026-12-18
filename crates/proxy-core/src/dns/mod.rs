@@ -129,7 +129,10 @@ impl Resolver {
                 .target_addresses(host, target.port, true)
                 .await?
                 .into_iter()
-                .find(|addr| ipv4.is_none_or(|ipv4| addr.is_ipv4() == ipv4))
+                .find(|addr| {
+                    ipv4.is_none_or(|ipv4| addr.is_ipv4() == ipv4)
+                        && crate::network::source::current().allows(addr.ip())
+                })
                 .context("UDP target not resolved"),
         }
     }
@@ -144,19 +147,24 @@ impl Resolver {
         port: u16,
         direct: bool,
     ) -> Result<Vec<SocketAddr>> {
-        let Some(state) = &self.state else {
-            return system::lookup(host, port).await;
-        };
-        let domain = normalize_domain(host);
-        let selection = state.settings.select(&domain, direct);
-        state
-            .addresses(
+        let resolve = async {
+            let Some(state) = &self.state else {
+                return system::lookup(host, port).await;
+            };
+            let domain = normalize_domain(host);
+            let selection = state.settings.select(&domain, direct);
+            // DNS work ends at dial time. Keep its state out of long-lived IP relays.
+            Box::pin(state.addresses(
                 host,
                 port,
                 Some(selection),
                 Work::Target,
                 self.proxy.clone(),
-            )
+            ))
+            .await
+        };
+        crate::network::source::Source::default()
+            .scope(resolve)
             .await
     }
 }
@@ -193,23 +201,35 @@ pub(crate) async fn resolve_tunnel(
 impl NodeResolver {
     pub(crate) async fn addresses(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
         if let Ok(ip) = host.parse() {
+            anyhow::ensure!(
+                crate::network::source::current().allows(ip),
+                "sendThrough has no source IP for the proxy server address family"
+            );
             return Ok(vec![SocketAddr::new(ip, port)]);
         }
-        if let Some(state) = &self.0 {
-            return state
-                .addresses(
-                    host,
-                    port,
-                    state.settings.node.as_ref().map(|primary| Selection {
-                        primary,
-                        fallback: None,
-                    }),
-                    Work::Node,
-                    None,
-                )
-                .await;
-        }
-        system::lookup(host, port).await
+        let resolve = async {
+            if let Some(state) = &self.0 {
+                return state
+                    .addresses(
+                        host,
+                        port,
+                        state.settings.node.as_ref().map(|primary| Selection {
+                            primary,
+                            fallback: None,
+                        }),
+                        Work::Node,
+                        None,
+                    )
+                    .await;
+            }
+            system::lookup(host, port).await
+        };
+        let source = crate::network::source::current();
+        let mut addresses = crate::network::source::Source::default()
+            .scope(resolve)
+            .await?;
+        addresses.retain(|address| source.allows(address.ip()));
+        Ok(addresses)
     }
 
     pub(crate) async fn tcp(&self, host: &str, port: u16) -> Result<TcpStream> {

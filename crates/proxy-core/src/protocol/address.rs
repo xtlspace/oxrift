@@ -66,8 +66,10 @@ impl Destination {
     pub(super) async fn read_vless_endpoint(
         reader: &mut (impl AsyncRead + Unpin + ?Sized),
     ) -> Result<Self> {
-        let port = reader.read_u16().await?;
-        let kind = reader.read_u8().await?;
+        let mut endpoint = [0; 3];
+        reader.read_exact(&mut endpoint).await?;
+        let [hi, lo, kind] = endpoint;
+        let port = u16::from_be_bytes([hi, lo]);
         let host = Host::read(reader, kind, 2, 3).await?;
         Ok(Self { host, port })
     }

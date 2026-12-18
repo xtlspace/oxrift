@@ -7,6 +7,21 @@ use std::{
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::net::{TcpSocket, TcpStream};
 
+use super::source;
+
+pub fn received_on<F: std::future::Future>(
+    ip: Option<IpAddr>,
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    source::receive_on(ip, future)
+}
+
+pub fn inherit_receiver<F: std::future::Future>(
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    received_on(source::origin(), future)
+}
+
 static IPV4: AtomicU32 = AtomicU32::new(0);
 static IPV6: AtomicU32 = AtomicU32::new(0);
 
@@ -93,7 +108,8 @@ pub fn mark_socket(socket: &SockRef<'_>, target: IpAddr) -> io::Result<()> {
 }
 
 pub async fn tcp(target: SocketAddr) -> io::Result<TcpStream> {
-    if route_option(target.ip()) == 0 {
+    let source = source::current().binding(target.ip())?;
+    if source.is_none() && route_option(target.ip()) == 0 {
         return TcpStream::connect(target).await;
     }
     let socket = if target.is_ipv4() {
@@ -102,12 +118,46 @@ pub async fn tcp(target: SocketAddr) -> io::Result<TcpStream> {
         TcpSocket::new_v6()?
     };
     bypass(&SockRef::from(&socket), target.ip())?;
+    if let Some(source) = source {
+        #[cfg(target_os = "linux")]
+        defer_source_port(&socket)?;
+        socket.bind(SocketAddr::new(source, 0))?;
+    }
     socket.connect(target).await
+}
+
+#[cfg(target_os = "linux")]
+fn defer_source_port(socket: &TcpSocket) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let enabled: libc::c_int = 1;
+    // Allocate the ephemeral port at connect, allowing reuse across different destinations.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_BIND_ADDRESS_NO_PORT,
+            (&raw const enabled).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ENOPROTOOPT) {
+        return Ok(());
+    }
+    Err(error)
 }
 
 pub async fn tcp_any(addresses: &[SocketAddr]) -> io::Result<TcpStream> {
     let mut last = io::Error::new(io::ErrorKind::AddrNotAvailable, "no outbound addresses");
-    for &address in addresses {
+    let source = source::current();
+    for &address in addresses
+        .iter()
+        .filter(|address| source.allows(address.ip()))
+    {
         match tcp(address).await {
             Ok(stream) => return Ok(stream),
             Err(error) => last = error,
@@ -133,13 +183,22 @@ pub async fn tcp_host(host: &str, port: u16) -> io::Result<TcpStream> {
     if let Ok(address) = host.parse::<IpAddr>() {
         return tcp(SocketAddr::new(address, port)).await;
     }
-    let addresses = crate::dns::system::lookup(host, port)
+    let addresses = source::Source::default()
+        .scope(crate::dns::system::lookup(host, port))
         .await
         .map_err(io::Error::other)?;
     tcp_any(&addresses).await
 }
 
+pub(crate) fn udp_local(mut bind: SocketAddr, target: IpAddr) -> io::Result<SocketAddr> {
+    if let Some(ip) = source::current().binding(target)? {
+        bind.set_ip(ip);
+    }
+    Ok(bind)
+}
+
 pub fn udp(bind: SocketAddr, target: IpAddr) -> io::Result<std::net::UdpSocket> {
+    let bind = udp_local(bind, target)?;
     if route_option(target) == 0 {
         return std::net::UdpSocket::bind(bind);
     }

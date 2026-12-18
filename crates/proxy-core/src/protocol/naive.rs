@@ -18,7 +18,7 @@ use proxy_config::Security;
 use super::{Destination, address::Host, uot};
 
 pub(crate) use client::Client;
-pub use server::{Forward, Server};
+pub use server::{Access, Forward, Server};
 
 const HEADER_LIMIT: usize = 16 * 1024;
 const STREAM_LIMIT: u32 = 64;

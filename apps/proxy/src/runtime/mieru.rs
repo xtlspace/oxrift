@@ -127,7 +127,12 @@ pub(super) async fn serve(
     )
     .await??;
     drop(handshake);
-    let account = Arc::new(initial.users.connect_exact(accepted.user, peer.ip())?);
+    let account = Arc::new(
+        initial
+            .users
+            .connect_managed(accepted.user, peer.ip(), true)
+            .await?,
+    );
     let (incoming, mut streams) = mpsc::channel(16);
     let carrier = accepted.serve(incoming, shared.idle);
     tokio::pin!(carrier);
@@ -144,12 +149,12 @@ pub(super) async fn serve(
                 if !node.fresh() || node.mieru.is_none() { continue; }
                 let shared = shared.clone();
                 let account = account.clone();
-                tasks.spawn(async move {
+                tasks.spawn(proxy_core::network::outbound::inherit_receiver(async move {
                     let _permit = permit;
                     if let Err(error) = forward(stream, &node, &shared, peer, &account).await {
                         log::debug!("Mieru stream from {peer}: {error:#}");
                     }
-                });
+                }));
             }
         }
     }
@@ -161,7 +166,8 @@ pub(super) async fn serve_udp(
     shared: Arc<Shared>,
     cancellation: CancellationToken,
 ) {
-    if let Ok(address) = socket.local_addr() {
+    let local = socket.local_addr().ok();
+    if let Some(address) = local {
         log::info!(
             "{} listening on {address} (Mieru UDP)",
             states.borrow().label
@@ -192,12 +198,17 @@ pub(super) async fn serve_udp(
                 let node = states.borrow().clone();
                 if !node.fresh() { continue; }
                 let Ok(permit) = shared.permits.clone().try_acquire_owned() else { continue; };
-                let Ok(user) = node.users.connect_exact(accepted.user, accepted.peer.ip()) else { continue; };
-                let user = Arc::new(user);
                 let shared = shared.clone();
                 let cancellation = cancellation.clone();
-                jobs.spawn(async move {
+                jobs.spawn(proxy_core::network::outbound::received_on(local.map(|address| address.ip()), async move {
                     let _permit = permit;
+                    let user = tokio::select! {
+                        _ = cancellation.cancelled() => return,
+                        session = node.users.connect_managed(accepted.user, accepted.peer.ip(), true) => {
+                            let Ok(session) = session else { return; };
+                            Arc::new(session)
+                        }
+                    };
                     tokio::select! {
                         _ = cancellation.cancelled() => {}
                         _ = user.cancel().cancelled() => {}
@@ -207,7 +218,7 @@ pub(super) async fn serve_udp(
                             }
                         }
                     }
-                });
+                }));
             }
         }
     }
@@ -223,14 +234,11 @@ async fn forward(
     let request = timeout(shared.handshake, socks5::read_command(&mut stream)).await??;
     match request {
         socks5::Request::Connect(destination) => {
-            let result = timeout(
-                shared.connect,
-                node.router.connect(&node.name, peer, &destination),
-            )
-            .await
-            .context("Mieru outbound connection timeout")
-            .and_then(|result| result);
-            let mut target = match result {
+            let result = timeout(shared.connect, node.tcp(shared, peer).prepare(&destination))
+                .await
+                .context("Mieru outbound connection timeout")
+                .and_then(|result| result);
+            let plan = match result {
                 Ok(target) => target,
                 Err(error) => {
                     socks5::respond(&mut stream, 5).await?;
@@ -238,13 +246,17 @@ async fn forward(
                 }
             };
             socks5::respond(&mut stream, 0).await?;
+            let mut target = node
+                .tcp(shared, peer)
+                .finish(plan, &mut *stream, Some(user))
+                .await?;
             relay::relay(
                 &mut *stream,
                 &mut *target,
                 &shared.budget,
                 shared.idle,
                 user.rate(),
-                |flow, count| user.count(flow, count),
+                |up, down| user.count_transfer(up, down),
             )
             .await?;
         }

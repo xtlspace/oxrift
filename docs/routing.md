@@ -19,6 +19,7 @@ routing:
 
 | 字段 | 说明 |
 | --- | --- |
+| `sniff` | 可选。[流量嗅探](sniff.md)设置，默认关闭。 |
 | `resolve_destination` | 可选，默认 `false`。开启后可[解析域名并按目标 IP 选路](#解析域名后按-ip-选路)。 |
 | `rules` | 可选，按顺序检查列表中的规则。 |
 | `rules[].match` | 必填，填写下方[匹配条件](#匹配条件)。 |
@@ -29,6 +30,7 @@ routing:
 
 | `match` 字段 | 说明 |
 | --- | --- |
+| `domain_source` | 可选，默认 `auto`。`original` 只看原始目标域名，`sniffed` 只看嗅探域名，`sni` 只看 TLS 或 QUIC 握手中可见的 SNI，`http_host` 只看 HTTP 请求的主机名。用于同一层的域名条件、`geosite` 和 `rule_set`。指定来源没有域名时，该条件不匹配。 |
 | `domains` | 精确域名列表。 |
 | `domain_suffixes` | 域名后缀列表。比如 `example.org` 匹配该域名及其子域名。 |
 | `domain_keywords` | 域名包含任一关键词即命中。 |
@@ -42,8 +44,11 @@ routing:
 | `source_geoip` | [GeoIP 分类](geodata.md)，匹配连接到 Oxrift 的对端 IP。 |
 | `destination_ports` | 目标端口列表。支持单个端口和闭区间，例如 `[443, "5000-5010"]`。 |
 | `source_ports` | 对端连接使用的源端口，写法同 `destination_ports`。 |
+| `sniffed_protocols` | [流量嗅探](sniff.md)识别的协议列表，支持 `http`、`tls`、`quic`。 |
 | `network` | 连接的网络类型。填 `tcp` 或 `udp`。 |
 | `inbounds` | 引用同一份代理配置的[入站名称](inbounds/README.md)。 |
+
+`domain_source: auto` 优先使用嗅探域名，缺失时使用原目标域名。握手带 ECH 扩展时优先保留原域名。`domain_source` 只控制当前层的域名条件，嵌套条件可以各自指定来源。拨号目标由 [`sniff.mode`](sniff.md#路由和实际目标) 控制。
 
 同一列表命中任意一项即可。一条规则里的多个条件需同时命中。域名匹配忽略 ASCII 大小写和末尾的点。开启目标解析后，域名和目标 IP 可以同时参与一条规则。任一满足即可的规则可用 `or` 组合。
 

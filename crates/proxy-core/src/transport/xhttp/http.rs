@@ -72,8 +72,8 @@ pub(super) fn serve(
 
 pub(super) struct Client {
     pub(super) dial: TcpDial,
-    h1: Mutex<Vec<http1::SendRequest<Body>>>,
-    h2: Mutex<Option<http2::SendRequest<Body>>>,
+    h1: Mutex<Vec<(crate::network::source::Source, http1::SendRequest<Body>)>>,
+    h2: Mutex<crate::network::source::Cache<http2::SendRequest<Body>>>,
 }
 
 impl Client {
@@ -81,7 +81,7 @@ impl Client {
         Self {
             dial,
             h1: Mutex::new(Vec::new()),
-            h2: Mutex::new(None),
+            h2: Mutex::new(crate::network::source::Cache::new()),
         }
     }
 
@@ -99,8 +99,12 @@ impl Client {
         *request.uri_mut() = http::Uri::from(path);
         let reusable =
             request.method() == Method::POST && request.body().size_hint().exact().is_some();
+        let source = crate::network::source::current();
         let cached = if reusable {
-            self.h1.lock().await.pop()
+            let mut pool = self.h1.lock().await;
+            pool.iter()
+                .rposition(|(key, _)| *key == source)
+                .map(|index| pool.swap_remove(index).1)
         } else {
             None
         };
@@ -123,7 +127,7 @@ impl Client {
             }
             let mut pool = self.h1.lock().await;
             if pool.len() < 8 && !sender.is_closed() {
-                pool.push(sender);
+                pool.push((source, sender));
             }
             return Ok(Response::from_parts(parts, super::body::empty()));
         }
@@ -149,8 +153,9 @@ impl Client {
         port: u16,
     ) -> Result<Response<Body>> {
         let mut sender = {
+            let source = crate::network::source::current();
             let mut cached = self.h2.lock().await;
-            if let Some(sender) = cached.as_ref().filter(|sender| !sender.is_closed()) {
+            if let Some(sender) = cached.get(&source).filter(|sender| !sender.is_closed()) {
                 sender.clone()
             } else {
                 let io = TokioIo::new(self.dial.connect(server, port).await?);
@@ -161,7 +166,7 @@ impl Client {
                 tokio::spawn(async move {
                     let _ = connection.await;
                 });
-                *cached = Some(sender.clone());
+                cached.put(source, sender.clone());
                 sender
             }
         };

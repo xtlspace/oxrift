@@ -1,13 +1,15 @@
+mod forwarding;
 pub(crate) mod h3_datagram;
 pub(crate) mod h3_qpack_backend;
 pub(crate) mod http2;
 mod http_upgrade;
 mod mkcp;
+mod proxy_protocol;
 pub mod quic;
 mod websocket;
 mod xhttp;
 
-use std::{any::Any, path::Path, sync::Arc, time::Duration};
+use std::{any::Any, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use proxy_config::{Security, Transport};
@@ -24,6 +26,7 @@ use crate::security::{
     switchable::{RecordSocket, Switchable},
     tls,
 };
+pub use forwarding::Forwarding;
 
 pub trait ProxyIo: AsyncRead + AsyncWrite + Unpin + Send + Any {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + Any> ProxyIo for T {}
@@ -31,6 +34,7 @@ pub type Stream = Box<dyn ProxyIo>;
 
 #[derive(Clone)]
 pub struct Ingress {
+    forwarding: Forwarding,
     transport: Transport,
     tls: Option<tokio_rustls::TlsAcceptor>,
     reality: Option<reality::RealityServer>,
@@ -40,6 +44,7 @@ pub struct Ingress {
 }
 
 pub struct IncomingStream {
+    pub headers: http::HeaderMap,
     pub stream: Stream,
     pub authenticate: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -47,11 +52,20 @@ pub struct IncomingStream {
 pub enum Incoming {
     One(Stream),
     Multiplexed(mpsc::Receiver<IncomingStream>, Arc<CancellationToken>),
-    Fallback(Stream, String, anyhow::Error),
+    Fallback(Stream, String, anyhow::Error, Vec<u8>),
 }
 
 impl Ingress {
     pub fn new(transport: Transport, security: &Security, base: &Path) -> Result<Self> {
+        Self::with_certificate(transport, security, base, None)
+    }
+
+    pub fn with_certificate(
+        transport: Transport,
+        security: &Security,
+        base: &Path,
+        live: Option<&Arc<crate::security::LiveCertificate>>,
+    ) -> Result<Self> {
         proxy_config::validate_inbound_layers(&transport, security)?;
         let mkcp = mkcp_config(&transport, base)?;
         let (tls, reality) = if matches!(security, Security::Reality { .. }) {
@@ -60,7 +74,7 @@ impl Ingress {
                 Some(reality::RealityServer::new(security, &transport, base)?),
             )
         } else {
-            (tls::acceptor(security, &transport, base)?, None)
+            (tls::acceptor(security, &transport, base, live)?, None)
         };
         Ok(Self {
             xhttp: xhttp_server(&transport)?,
@@ -68,23 +82,38 @@ impl Ingress {
             transport,
             tls,
             reality,
+            forwarding: Forwarding::default(),
             switchable: false,
         })
     }
 
-    pub fn with_pem(transport: Transport, certificate: &str, key: &str) -> Result<Self> {
-        let tls = Some(tls::accept_pem(
-            certificate.as_bytes(),
-            key.as_bytes(),
-            &transport,
-            &[],
-        )?);
+    pub fn with_pem(
+        transport: Transport,
+        certificate: &str,
+        key: &str,
+        alpn: &[String],
+    ) -> Result<Self> {
+        let tls = tls::accept_pem(certificate.as_bytes(), key.as_bytes(), &transport, alpn)?;
+        Self::with_acceptor(transport, tls)
+    }
+
+    pub fn with_live(
+        transport: Transport,
+        live: &Arc<crate::security::LiveCertificate>,
+        alpn: &[String],
+    ) -> Result<Self> {
+        let tls = tls::accept_live(live, &transport, alpn);
+        Self::with_acceptor(transport, tls)
+    }
+
+    fn with_acceptor(transport: Transport, tls: tokio_rustls::TlsAcceptor) -> Result<Self> {
         Ok(Self {
             xhttp: xhttp_server(&transport)?,
             mkcp: mkcp_config(&transport, Path::new("."))?,
             transport,
-            tls,
+            tls: Some(tls),
             reality: None,
+            forwarding: Forwarding::default(),
             switchable: false,
         })
     }
@@ -109,6 +138,7 @@ impl Ingress {
             transport,
             tls: None,
             reality,
+            forwarding: Forwarding::default(),
             switchable: false,
         })
     }
@@ -161,18 +191,51 @@ impl Ingress {
             .map(|server| xhttp::serve_h3(connection, server.clone()))
     }
 
-    pub async fn accept(&self, socket: TcpStream, timeout: Duration) -> Result<Incoming> {
+    pub fn set_forwarding(&mut self, forwarding: Forwarding) {
+        self.forwarding = forwarding;
+    }
+
+    pub fn client_addr(&self, peer: SocketAddr, headers: &http::HeaderMap) -> SocketAddr {
+        self.forwarding.client(peer, headers)
+    }
+
+    pub async fn accept(
+        &self,
+        mut socket: TcpStream,
+        timeout: Duration,
+        peer: &mut SocketAddr,
+    ) -> Result<Incoming> {
         socket.set_nodelay(true)?;
+        let mut destination = None;
+        if self.forwarding.accept_proxy {
+            ensure!(
+                self.forwarding.trusted.contains(peer.ip()),
+                "untrusted PROXY sender"
+            );
+            if let Some((src, dst)) = proxy_protocol::read(&mut socket).await? {
+                *peer = src;
+                destination = Some(dst);
+            }
+        }
+        if self.forwarding.xver != 0 && destination.is_none() {
+            destination = Some(socket.local_addr()?);
+        }
         let stream: Stream = if let Some(reality) = &self.reality {
             match reality.accept(socket, self.switchable).await? {
                 reality::Accepted::Authenticated(stream) => stream,
                 reality::Accepted::Forward(stream, target, reason) => {
-                    return Ok(Incoming::Fallback(stream, target, reason));
+                    let header = match (self.forwarding.xver, destination) {
+                        (0, _) | (_, None) => Vec::new(),
+                        (version, Some(dst)) => proxy_protocol::encode(version, *peer, dst),
+                    };
+                    return Ok(Incoming::Fallback(stream, target, reason, header));
                 }
             }
         } else if let Some(tls) = &self.tls {
             if self.switchable {
                 Switchable::wrap(tls.accept(RecordSocket::new(socket)).await?)
+            } else if matches!(self.transport, Transport::Raw) {
+                Box::new(tls.accept(crate::relay::TlsSocket::new(socket)).await?)
             } else {
                 Box::new(tls.accept(socket).await?)
             }
@@ -183,10 +246,12 @@ impl Ingress {
             Transport::Quic => bail!("QUIC transport requires a UDP listener"),
             Transport::Mkcp(_) => bail!("mKCP transport requires a UDP listener"),
             Transport::Raw => Ok(Incoming::One(stream)),
-            Transport::HttpUpgrade(settings) => {
-                Ok(Incoming::One(http_upgrade::accept(stream, settings).await?))
-            }
-            Transport::Ws { path, .. } => Ok(Incoming::One(websocket::accept(stream, path).await?)),
+            Transport::HttpUpgrade(settings) => Ok(Incoming::One(
+                http_upgrade::accept(stream, settings, &self.forwarding, peer).await?,
+            )),
+            Transport::Ws { path, .. } => Ok(Incoming::One(
+                websocket::accept(stream, path, &self.forwarding, peer).await?,
+            )),
             Transport::Xhttp(settings)
                 if settings.http_version == proxy_config::HttpVersion::H3 =>
             {
@@ -238,6 +303,7 @@ pub struct Egress {
 
 #[derive(Clone)]
 struct TcpDial {
+    raw_tls: bool,
     resolver: crate::dns::NodeResolver,
     tls: Option<tls::Connector>,
     server_name: Option<rustls::pki_types::ServerName<'static>>,
@@ -250,6 +316,8 @@ impl TcpDial {
         socket.set_nodelay(true)?;
         if let Some(reality) = &self.reality {
             reality.connect(socket).await
+        } else if self.raw_tls {
+            self.connect_tls(crate::relay::TlsSocket::new(socket)).await
         } else if self.tls.is_some() {
             self.connect_tls(socket).await
         } else {
@@ -290,6 +358,8 @@ impl Egress {
             (tls, server_name, None)
         };
         let tcp = TcpDial {
+            raw_tls: matches!(transport, Transport::Raw)
+                && matches!(tls, Some(tls::Connector::Rustls(_))),
             resolver,
             tls,
             server_name,

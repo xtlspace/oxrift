@@ -34,8 +34,11 @@ impl InboundConfig {
     ) -> Result<Self> {
         ensure!(
             matches!(inbound.transport, Transport::Raw)
-                && matches!(inbound.security, Security::Tls { .. }),
-            "AnyTLS requires its native TCP transport and TLS"
+                && matches!(
+                    inbound.security,
+                    Security::Tls { .. } | Security::Reality { .. }
+                ),
+            "AnyTLS requires its native TCP transport and TLS or REALITY"
         );
         ensure!(!group.is_empty(), "AnyTLS user_set is empty");
         ensure!(
@@ -89,7 +92,7 @@ pub(super) async fn serve(
     )
     .await??;
     drop(handshake);
-    let account = Arc::new(initial.users.connect_exact(user, peer.ip())?);
+    let account = Arc::new(initial.users.connect_managed(user, peer.ip(), true).await?);
     let (incoming, mut streams) = mpsc::channel(16);
     let carrier = anytls::serve(stream, incoming, config.padding.clone(), shared.idle);
     tokio::pin!(carrier);
@@ -106,12 +109,12 @@ pub(super) async fn serve(
                 if !node.fresh() || node.anytls.is_none() { continue; }
                 let shared = shared.clone();
                 let account = account.clone();
-                tasks.spawn(async move {
+                tasks.spawn(proxy_core::network::outbound::inherit_receiver(async move {
                     let _permit = permit;
                     if let Err(error) = forward(stream, &node, &shared, peer, &account).await {
                         log::debug!("AnyTLS stream from {peer}: {error:#}");
                     }
-                });
+                }));
             }
         }
     }
@@ -136,14 +139,14 @@ async fn forward(
         )
         .await??;
         let link = match &fixed {
-            Some(target) => Some(
+            Some(target) if !node.router.inspect_udp(&node.name, target) => Some(
                 acknowledge(
                     acknowledgment,
                     timeout(shared.connect, node.router.udp(&node.name, peer, target)).await,
                 )
                 .await?,
             ),
-            None => {
+            _ => {
                 acknowledgment.send(None).await?;
                 None
             }
@@ -159,22 +162,22 @@ async fn forward(
         )
         .await;
     }
-    let mut target = acknowledge(
+    let plan = acknowledge(
         acknowledgment,
-        timeout(
-            shared.connect,
-            node.router.connect(&node.name, peer, &destination),
-        )
-        .await,
+        timeout(shared.connect, node.tcp(shared, peer).prepare(&destination)).await,
     )
     .await?;
+    let mut target = node
+        .tcp(shared, peer)
+        .finish(plan, &mut *stream, Some(account))
+        .await?;
     relay::relay(
         &mut *stream,
         &mut *target,
         &shared.budget,
         shared.idle,
         account.rate(),
-        |flow, count| account.count(flow, count),
+        |up, down| account.count_transfer(up, down),
     )
     .await?;
     Ok(())

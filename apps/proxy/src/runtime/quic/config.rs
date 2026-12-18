@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     path::Path,
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -8,6 +9,7 @@ use panel_adapters::{NodeProtocol, PemIdentity};
 use proxy_config::{Congestion, LocalUser, Protocol};
 use proxy_core::{
     protocol::{hysteria2::ServerBandwidth, quic},
+    security::LiveCertificate,
     users::{UserSpec, Users},
 };
 
@@ -18,6 +20,7 @@ pub(in crate::runtime) fn local_config(
     group: &BTreeMap<String, LocalUser>,
     users: &Users,
     base: &Path,
+    live: Option<&Arc<LiveCertificate>>,
 ) -> Result<Inbound> {
     quic::validate_transport(&spec.transport)?;
     ensure!(!group.is_empty(), "QUIC user_set is empty");
@@ -88,7 +91,8 @@ pub(in crate::runtime) fn local_config(
             None,
         )
     };
-    let config = quic::server_from_files(&spec.security, base, h3, controller, early_data)?;
+    let config =
+        quic::server_from_security(&spec.security, base, live, h3, controller, early_data)?;
     Ok(Inbound {
         config,
         obfs,
@@ -99,6 +103,7 @@ pub(in crate::runtime) fn local_config(
 pub(in crate::runtime) fn panel_config(
     protocol: &NodeProtocol,
     tls: Option<&PemIdentity>,
+    live: Option<&Arc<LiveCertificate>>,
 ) -> Result<Option<Inbound>> {
     let (auth, controller, early_data, obfs) = match protocol {
         NodeProtocol::Hysteria2 {
@@ -130,18 +135,22 @@ pub(in crate::runtime) fn panel_config(
         ),
         _ => return Ok(None),
     };
-    let Some(pem) = tls else {
-        bail!("managed QUIC listeners require TLS");
-    };
     let h3 = matches!(auth, Authentication::Hysteria2 { .. });
-    let config = quic::server_config(
-        pem.certificate.as_bytes(),
-        pem.private_key.as_bytes(),
-        &[],
-        h3,
-        controller,
-        early_data,
-    )?;
+    let config = if let Some(live) = live {
+        quic::server_live(live, &[], h3, controller, early_data)?
+    } else {
+        let Some(pem) = tls else {
+            bail!("managed QUIC listeners require TLS");
+        };
+        quic::server_config(
+            pem.certificate.as_bytes(),
+            pem.private_key.as_bytes(),
+            &[],
+            h3,
+            controller,
+            early_data,
+        )?
+    };
     Ok(Some(Inbound {
         config,
         obfs,

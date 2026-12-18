@@ -14,7 +14,7 @@ use proxy_core::{
         mux, shadowsocks, snell, socks5, trojan, uot, vless, vmess,
     },
     relay::{self, BufferBudget},
-    routing::Router,
+    routing::{Router, TcpIngress},
     transport::Ingress,
     users::{Session, Users},
 };
@@ -33,6 +33,7 @@ pub struct Shared {
     pub connect: Duration,
     pub idle: Duration,
     pub shutdown: CancellationToken,
+    pub(super) acme: super::acme::Manager,
 }
 
 pub struct NodeState {
@@ -63,6 +64,11 @@ pub struct NodeState {
 }
 
 impl NodeState {
+    pub(super) fn tcp<'a>(&'a self, shared: &'a Shared, peer: SocketAddr) -> TcpIngress<'a> {
+        self.router
+            .tcp_ingress(&self.name, peer, &shared.budget, shared.connect)
+    }
+
     pub(super) fn fresh(&self) -> bool {
         self.staleness.as_ref().is_none_or(|(updated, limit)| {
             updated.lock().expect("staleness lock poisoned").elapsed() <= *limit
@@ -131,14 +137,6 @@ pub(super) async fn connection(
     ensure!(node.fresh(), "panel user data is stale");
     let peer = addresses.remote;
     match node.protocol {
-        Protocol::Naive => {
-            let server = node
-                .naive
-                .as_ref()
-                .context("Naive listener is not configured")?;
-            let forward = super::naive::forward(&node, &shared, cancellation);
-            server.h2(stream, forward, peer, authenticated).await?;
-        }
         Protocol::Masque => {
             let server = node
                 .masque
@@ -205,10 +203,10 @@ pub(super) async fn connection(
             }
             let connection = timeout(
                 shared.connect,
-                node.router.connect(&node.name, peer, &destination),
+                node.tcp(&shared, peer).prepare(&destination),
             )
             .await;
-            let mut target = match connection {
+            let plan = match connection {
                 Ok(Ok(target)) => target,
                 Ok(Err(error)) => {
                     socks5::respond(&mut stream, 5).await?;
@@ -220,13 +218,17 @@ pub(super) async fn connection(
                 }
             };
             socks5::respond(&mut stream, 0).await?;
+            let mut target = node
+                .tcp(&shared, peer)
+                .finish(plan, &mut *stream, account.as_ref())
+                .await?;
             tokio::select! {
                 result = relay::relay_streams(
                     &mut *stream, &mut *target, &shared.budget, shared.idle,
                     account.as_ref().and_then(Session::rate),
-                    |flow, size| {
+                    |up, down| {
                         if let Some(account) = &account {
-                            account.count(flow, size);
+                            account.count_transfer(up, down);
                         }
                     },
                 ) => result?,
@@ -240,21 +242,31 @@ pub(super) async fn connection(
                 .context("VMess listener was not configured")?;
             let (request, command) =
                 timeout(shared.handshake, server.request(&mut stream)).await??;
-            let account = Arc::new(node.users.connect_exact(request.user, peer.ip())?);
+            let account = Arc::new(
+                node.users
+                    .connect_managed(request.user, peer.ip(), true)
+                    .await?,
+            );
             authenticated();
             let forward = async {
                 match command {
                     vmess::Command::Udp(destination) => {
-                        let link = timeout(
-                            shared.connect,
-                            node.router.udp(&node.name, peer, &destination),
-                        )
-                        .await??;
+                        let link = if node.router.inspect_udp(&node.name, &destination) {
+                            None
+                        } else {
+                            Some(
+                                timeout(
+                                    shared.connect,
+                                    node.router.udp(&node.name, peer, &destination),
+                                )
+                                .await??,
+                            )
+                        };
                         let stream = request.accept(stream).await?;
                         super::stream_udp::forward(
                             stream,
                             super::stream_udp::Framing::Uot(Some(destination)),
-                            Some(link),
+                            link,
                             &node,
                             &shared,
                             peer,
@@ -290,19 +302,23 @@ pub(super) async fn connection(
                             )
                             .await;
                         }
-                        let mut target = timeout(
+                        let plan = timeout(
                             shared.connect,
-                            node.router.connect(&node.name, peer, &destination),
+                            node.tcp(&shared, peer).prepare(&destination),
                         )
                         .await??;
                         let mut stream = request.accept(stream).await?;
+                        let mut target = node
+                            .tcp(&shared, peer)
+                            .finish(plan, &mut *stream, Some(&account))
+                            .await?;
                         relay::relay(
                             &mut *stream,
                             &mut *target,
                             &shared.budget,
                             shared.idle,
                             account.rate(),
-                            |flow, count| account.count(flow, count),
+                            |up, down| account.count_transfer(up, down),
                         )
                         .await?;
                     }
@@ -336,23 +352,22 @@ pub(super) async fn connection(
                 trojan::read_request(&mut stream, passwords),
             )
             .await??;
-            let account = Arc::new(node.users.connect_exact(user, peer.ip())?);
+            let account = Arc::new(node.users.connect_managed(user, peer.ip(), true).await?);
             authenticated();
             let forward = async {
                 match request {
                     trojan::Request::Connect(destination) => {
-                        let mut target = timeout(
-                            shared.connect,
-                            node.router.connect(&node.name, peer, &destination),
-                        )
-                        .await??;
+                        let mut target = node
+                            .tcp(&shared, peer)
+                            .open(&destination, &mut *stream, Some(&account))
+                            .await?;
                         relay::relay(
                             &mut *stream,
                             &mut *target,
                             &shared.budget,
                             shared.idle,
                             account.rate(),
-                            |flow, count| account.count(flow, count),
+                            |up, down| account.count_transfer(up, down),
                         )
                         .await?;
                     }
@@ -379,15 +394,17 @@ pub(super) async fn connection(
         }
         Protocol::Vless => {
             let (mut stream, request) = timeout(shared.handshake, async {
-                let mut stream = match &node.vless_encryption {
-                    Some(server) => server.accept(stream).await?,
+                let stream = match &node.vless_encryption {
+                    Some(server) => Box::pin(server.accept(stream)).await?,
                     None => stream,
                 };
-                let request = vless::read_request(&mut stream).await?;
-                Ok::<_, anyhow::Error>((stream, request))
+                vless::accept(stream).await
             })
             .await??;
-            let session = node.users.connect(request.user, peer.ip())?;
+            let session = node
+                .users
+                .connect_managed(request.user, peer.ip(), false)
+                .await?;
             let flow = node.vless_flow.or(session.vless_flow());
             ensure!(
                 request.flow.is_none() || request.flow == flow,
@@ -440,17 +457,19 @@ pub(super) async fn connection(
                         )
                         .await;
                     }
-                    let mut target = timeout(
-                        shared.connect,
-                        node.router.connect(&node.name, peer, destination),
-                    )
-                    .await??;
+                    let plan =
+                        timeout(shared.connect, node.tcp(&shared, peer).prepare(destination))
+                            .await??;
                     vless::write_response(&mut stream).await?;
                     if request.flow.is_some() {
                         stream = vless::vision::wrap(stream, request.user, false, true)?;
                     }
+                    let mut target = node
+                        .tcp(&shared, peer)
+                        .finish(plan, &mut *stream, Some(&session))
+                        .await?;
                     tokio::select! {
-                        result = relay::relay_streams(&mut *stream, &mut *target, &shared.budget, shared.idle, session.rate(), |flow, count| session.count(flow, count)) => result?,
+                        result = relay::relay_streams(&mut *stream, &mut *target, &shared.budget, shared.idle, session.rate(), |up, down| session.count_transfer(up, down)) => result?,
                         _ = session.cancel().cancelled() => {}
                         _ = cancellation.cancelled() => {}
                     }
@@ -460,6 +479,18 @@ pub(super) async fn connection(
                         .destination
                         .as_ref()
                         .context("missing VLESS UDP destination")?;
+                    if node.router.inspect_udp(&node.name, destination) {
+                        vless::write_response(&mut stream).await?;
+                        let session = Arc::new(session);
+                        return tokio::select! {
+                            result = super::stream_udp::forward(
+                                stream, super::stream_udp::Framing::Uot(Some(destination.clone())),
+                                None, &node, &shared, peer, &session,
+                            ) => result,
+                            _ = session.cancel().cancelled() => Ok(()),
+                            _ = cancellation.cancelled() => Ok(()),
+                        };
+                    }
                     let link = timeout(
                         shared.connect,
                         node.router.udp(&node.name, peer, destination),
@@ -491,9 +522,10 @@ pub(super) async fn connection(
                 .ok_or_else(|| anyhow::anyhow!("Shadowsocks listener was not configured"))?;
             let (mut stream, destination, uid) =
                 timeout(shared.handshake, server.accept(stream, peer.ip())).await??;
-            let session = uid
-                .map(|id| node.users.connect_exact(id, peer.ip()))
-                .transpose()?;
+            let session = match uid {
+                Some(id) => Some(node.users.connect_managed(id, peer.ip(), true).await?),
+                None => None,
+            };
             authenticated();
             if let Some(version) = uot::version(&destination) {
                 ensure!(
@@ -504,16 +536,15 @@ pub(super) async fn connection(
                     .uot(stream, version, session.map(Arc::new), &cancellation)
                     .await;
             }
-            let mut target = timeout(
-                shared.connect,
-                node.router.connect(&node.name, peer, &destination),
-            )
-            .await??;
+            let mut target = node
+                .tcp(&shared, peer)
+                .open(&destination, &mut *stream, session.as_ref())
+                .await?;
             // Established relays only need their session and the chosen sockets.
             drop(node);
             tokio::select! {
-                result = relay::relay(&mut *stream, &mut *target, &shared.budget, shared.idle, session.as_ref().and_then(|session| session.rate()), |flow, count| {
-                    if let Some(session) = &session { session.count(flow, count); }
+                result = relay::relay(&mut *stream, &mut *target, &shared.budget, shared.idle, session.as_ref().and_then(|session| session.rate()), |up, down| {
+                    if let Some(session) = &session { session.count_transfer(up, down); }
                 }) => result?,
                 _ = async {
                     if let Some(session) = &session { session.cancel().cancelled().await; }

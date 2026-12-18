@@ -90,3 +90,14 @@ fn read_identity(pem: &str) -> Result<PemIdentity> {
         private_key: private_key.to_owned(),
     })
 }
+
+pub(super) fn fingerprint(pem: &str) -> Result<String> {
+    let certificate = rustls_pemfile::certs(&mut pem.as_bytes())
+        .next()
+        .transpose()?
+        .context("missing managed leaf certificate")?;
+    Ok(Sha256::digest(certificate.as_ref())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}

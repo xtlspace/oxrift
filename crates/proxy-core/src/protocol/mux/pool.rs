@@ -13,7 +13,11 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{Open, h2mux, smux, yamux};
-use crate::{Stream, protocol::Destination};
+use crate::{
+    Stream,
+    network::source::{self, Source},
+    protocol::Destination,
+};
 
 pub(crate) struct Pool {
     protocol: MultiplexProtocol,
@@ -26,6 +30,7 @@ pub(crate) struct Pool {
 }
 
 struct Carrier {
+    source: Source,
     opens: mpsc::Sender<Open>,
     usage: Arc<Usage>,
 }
@@ -62,6 +67,7 @@ impl Pool {
     where
         F: Future<Output = Result<Stream>> + Send + 'static,
     {
+        let source = source::current();
         let mut dial = Some(dial);
         let lease = loop {
             let changed = self.changed.notified();
@@ -72,12 +78,27 @@ impl Pool {
                 carriers.retain(|carrier| !carrier.usage.cancel.is_cancelled());
                 if let Some(lease) = carriers
                     .iter()
+                    .filter(|carrier| carrier.source == source)
                     .find_map(|carrier| carrier.reserve(self.streams))
                 {
                     break lease;
                 }
+                if carriers.len() == self.connections
+                    && let Some(idle) = carriers.iter().position(|carrier| {
+                        carrier.source != source
+                            && carrier
+                                .usage
+                                .state
+                                .lock()
+                                .expect("mux slot lock poisoned")
+                                .used
+                                == 0
+                    })
+                {
+                    carriers.swap_remove(idle);
+                }
                 if carriers.len() < self.connections {
-                    let carrier = self.dial(dial.take().expect("carrier is dialed once"));
+                    let carrier = self.dial(source, dial.take().expect("carrier is dialed once"));
                     let lease = Lease(carrier.clone());
                     carriers.push(carrier);
                     break lease;
@@ -98,7 +119,11 @@ impl Pool {
         super::request(stream, target, lease).await
     }
 
-    fn dial(&self, dial: impl Future<Output = Result<Stream>> + Send + 'static) -> Arc<Carrier> {
+    fn dial(
+        &self,
+        source: Source,
+        dial: impl Future<Output = Result<Stream>> + Send + 'static,
+    ) -> Arc<Carrier> {
         let (opens, mut receiver) = mpsc::channel(self.streams);
         let usage = Arc::new(Usage {
             state: Mutex::new(Slots {
@@ -110,6 +135,7 @@ impl Pool {
             cancel: CancellationToken::new(),
         });
         let carrier = Arc::new(Carrier {
+            source,
             opens,
             usage: usage.clone(),
         });
@@ -123,7 +149,7 @@ impl Pool {
                 _ = cancel.cancelled() => Ok(()),
                 _ = usage.wait_idle(idle) => Ok(()),
                 result = async {
-                    let stream = super::start(dial.await?, protocol, padded).await?;
+                    let stream = super::start(source.scope(dial).await?, protocol, padded).await?;
                     match protocol {
                         MultiplexProtocol::H2mux => h2mux::connect(stream, &mut receiver, cancel.clone()).await,
                         MultiplexProtocol::Smux => smux::connect(stream, &mut receiver, limit).await,
@@ -170,7 +196,7 @@ impl Drop for Lease {
             state.idle_since = Instant::now();
             usage.idle_changed.notify_one();
         }
-        usage.pool_changed.notify_one();
+        usage.pool_changed.notify_waiters();
     }
 }
 

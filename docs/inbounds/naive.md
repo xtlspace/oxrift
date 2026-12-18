@@ -41,6 +41,10 @@ inbounds:
 
 NaïveProxy 官方客户端使用 `https://用户:密码@域名:端口` 连接 H2，使用 `quic://用户:密码@域名:端口` 连接 H3。每条 CONNECT 流都按入站所属配置的[路由](../routing.md)转发。H2 和 H3 均可承载 TCP 代理流。
 
+## V2Node 托管
+
+在面板选择 Naïve、TLS 和监听网络。用户名为面板数字用户 ID，密码为用户 UUID。HTTP/2 与 HTTP/3 可以分别监听，也可以共用同一个端口号。见 [V2Node 节点协议](../panels/v2node.md#节点协议)。
+
 ## UDP over TCP
 
 启用后，同一端口同时接受普通 TCP、UoT v1 和 UoT v2 请求，包括 v2 固定目标与多目标。H2 在 TCP 上传输，H3 使用 QUIC 可靠流。客户端也需要支持对应的 UoT 版本。

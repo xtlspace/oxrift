@@ -42,12 +42,15 @@ export default defineConfig({
           { text: '系统代理', link: '/system-proxy' },
           { text: '推荐配置示例', link: '/configuration-example' },
           { text: 'V2Node 面板接入', link: '/panels/v2node' },
+          { text: 'Xboard 机器模式', link: '/panels/xbnode' },
+          { text: 'PPanel 接入', link: '/panels/ppanel' },
         ],
       },
       {
         text: '路由与 DNS',
         items: [
           { text: '路由', link: '/routing' },
+          { text: '流量嗅探', link: '/sniff' },
           { text: 'DNS', link: '/dns' },
           { text: 'GeoSite 和 GeoIP', link: '/geodata' },
         ],
@@ -96,6 +99,7 @@ export default defineConfig({
         items: [
           { text: '安全设置', link: '/security/README' },
           { text: 'TLS', link: '/security/tls' },
+          { text: 'ACME 自动证书', link: '/security/acme' },
           { text: 'REALITY', link: '/security/reality' },
         ],
       },

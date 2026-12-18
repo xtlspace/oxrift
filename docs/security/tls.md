@@ -14,8 +14,9 @@ security:
 
 | 字段 | 说明 |
 | --- | --- |
-| `certificate_file` | 必填。PEM 证书链文件路径。 |
-| `private_key` | 必填。`file` 填写 PEM 私钥文件路径。 |
+| `certificate_file` | 使用本机证书时必填。PEM 证书链文件路径。 |
+| `private_key` | 使用本机证书时必填。`file` 填写 PEM 私钥文件路径。 |
+| `acme` | 可选。自动签发和续期，与证书文件配置二选一。见 [ACME 自动证书](acme.md)。 |
 | `alpn` | 可选。允许协商的协议列表。省略时按选定传输使用默认值。 |
 
 ## 出站

@@ -77,10 +77,10 @@ pub async fn client_auth(
     Ok(udp)
 }
 
-pub async fn server_auth<T>(
+pub async fn server_auth<T, F: std::future::Future<Output = Option<T>>>(
     connection: &Connection,
     bandwidth: ServerBandwidth,
-    authenticate: impl Fn(&str) -> Option<T>,
+    authenticate: impl Fn(&str) -> F,
 ) -> Result<(HttpConnection, T)> {
     let mut h3 = h3::server::Connection::new(h3_quinn::Connection::new(connection.clone())).await?;
     while let Some(request) = h3.accept().await? {
@@ -96,10 +96,10 @@ pub async fn server_auth<T>(
                 .authority()
                 .is_some_and(|host| host == "hysteria")
         {
-            headers
-                .get(AUTH)
-                .and_then(|value| value.to_str().ok())
-                .and_then(&authenticate)
+            match headers.get(AUTH).and_then(|value| value.to_str().ok()) {
+                Some(password) => authenticate(password).await,
+                None => None,
+            }
         } else {
             None
         };

@@ -13,6 +13,7 @@ remote_configs:
     url: "https://panel-a.example.net"
     token: AIRPORT_A_NODE_TOKEN  # 替换为实际的面板密钥
     node_ids: [12, 13]
+    # trusted_proxies: ["127.0.0.1", "192.0.2.0/24"]  # 仅在需要本地覆盖时填写
     max_user_staleness: "30m"
 
   airport_b:  # “airport_b”为可自定义的面板连接名
@@ -29,14 +30,70 @@ remote_configs:
 | `token` | 必填。填写面板提供的节点通讯密钥。 |
 | `node_ids` | 必填。分配给本机的节点 ID 列表。每项是正整数，同一个连接内的 ID 唯一。不同面板可以有相同的节点 ID。 |
 | `max_user_staleness` | 可选。面板失联后，可使用上一次同步的用户列表接受新连接的时长，例如 `"30m"`。 |
+| `trusted_proxies` | 可选。覆盖该连接下所有节点的[可信代理范围](#真实-ip)。 |
+| `tls_certificates` | 仅面板选择已有证书（`file`）时需要。按[节点 ID 指定本机证书](#本机证书)。 |
 
 面板提供监听地址、端口、协议、传输、安全设置、路由、用户、限额和同步周期。后台按节点独立同步并向原面板上报。配置刷新失败时继续使用当前监听。用户数据超过时限后，该节点暂停接受新连接。面板确认撤销用户后，该用户的已有连接会关闭。
 
+面板 TLS 选择「HTTP 申请」或「DNS 申请」时，Oxrift 使用节点的 TLS 服务名申请证书并自动续期。见 [ACME 自动证书](../security/acme.md)。
+
 面板 TLS 选择「自签名」时，Oxrift 会为节点生成证书。证书和私钥按节点保存在 `oxrift.yaml` 同目录下的 `.oxrift-cache/certificates/`，重启时复用。首次生成会记录文件路径和证书 SHA-256，文件含私钥，请妥善备份。要使用 TLS 域名验证，在面板填写和客户端一致的服务器名称。选择「自签名（面板下发）」时，Oxrift 使用面板提供的证书和私钥。
+
+## 本机证书
+
+面板选择「已有受信任证书」时，在对应的面板连接下填写本机文件。Oxrift 只读取这里指定的路径。相对路径以 `oxrift.yaml` 所在目录为准。
+
+```yaml
+remote_configs:
+  airport_a:  # “airport_a”为可自定义的面板连接名
+    interface: v2node
+    url: "https://panel-a.example.net"
+    token: AIRPORT_A_NODE_TOKEN
+    node_ids: [12]
+    tls_certificates:
+      "12":  # 必须对应上面的节点 ID
+        certificate_file: "./certs/fullchain.pem"
+        private_key_file: "./certs/privkey.pem"
+```
+
+## 真实 IP
+
+有 CDN 或反向代理时，在面板为节点填写可信代理的出口 IP 或 CIDR。面板尚未提供这个字段时，可在 `oxrift.yaml` 的面板连接中填写 `trusted_proxies`。本地列表会替换面板列表，填 `[]` 表示不信任任何代理。最多 512 项，支持 IPv4 和 IPv6，不接受 `/0`。
+
+| 面板设置 | 作用 |
+| --- | --- |
+| `trusted_x_forwarded_for` | 按填写顺序读取来源地址请求头，例如 `CF-Connecting-IP`、`X-Real-IP` 或 `X-Forwarded-For`。 |
+| `network_settings.acceptProxyProtocol` | TCP 监听在握手前接收 PROXY Protocol v1 或 v2。启用后必须指定可信代理，直连客户端无法使用该端口。 |
+| `tls_settings.xver` | REALITY 回落到目标服务器时发送 PROXY Protocol。默认 `0` 不发送，`1` 和 `2` 对应协议版本。仅在目标服务器配置了相同协议时开启。 |
+
+WebSocket、HTTPUpgrade、HTTP/2、gRPC 和 XHTTP 支持从请求头获取地址。只填写上游代理会正确设置的头。单地址头应由反向代理覆盖。多级代理使用 `X-Forwarded-For` 时，从右向左跳过可信地址。没有可信代理时忽略转发头。
+
+先处理 PROXY Protocol，再判断提供 HTTP 请求头的代理是否可信。最终来源 IP 用于在线统计、设备限制和来源路由。HTTP/2 和 HTTP/3 在同一连接上按请求区分来源，XHTTP 分离上下行时采用下载请求的地址。
+
+## 拒绝未知 SNI
+
+在面板开启「拒绝未知 SNI」后，TLS 和 QUIC 握手必须携带匹配的 SNI。优先匹配节点的 DNS 名称列表或单个域名。未指定名称时，按当前证书的域名校验。通配符仅匹配一层子域名。通过 IP 连接的客户端也需要设置正确的服务器名称。
+
+## 在线设备和流量
+
+面板的两个阈值分别生效，单位为 KB（1 KB = 1000 字节）。
+
+| 面板字段 | 用途 |
+| --- | --- |
+| `node_report_min_traffic` | 按用户累计计费流量，未达阈值的流量留到后续上报。 |
+| `device_online_min_traffic` | 按用户和来源 IP 合计本次推送周期的上下行流量。达到阈值才上报该 IP，填 0 不过滤。短连接也会统计。 |
+
+同一个 IP 的多条连接共用一个设备名额。用户有设备上限时，节点按拉取周期从 `alivelist` 获取全局在线数量。达到上限后拒绝本节点新出现的 IP，已有连接和最近上报的 IP 可以继续使用。全局统计方式由面板决定。
+
+面板只返回数量。多个节点同时接入时可能短时超额，跨节点切换也可能需等待面板刷新。接口异常时暂用上次结果，超过三个拉取周期（至少 120 秒）后只执行本节点限制，接口恢复后自动更新。
+
+## 流量上报
 
 流量批次保存在 `oxrift.yaml` 旁的 `.oxrift-cache/traffic/`。Oxrift 会重试确认未入账的批次。如果面板可能已接收但回执丢失，Oxrift 会保留 `*.unconfirmed.json` 供核对，并继续上报新流量。核对时按日志中的节点和文件定位批次，确认面板的入账情况后再补记或归档。
 
 正常停止时，尚未上报的流量会写入待发送批次，下次启动时继续上报。
+
+## 节点协议
 
 [Hysteria2](../inbounds/hysteria2.md) 从面板读取 TLS、Salamander 和上下行带宽。面板的 `up_mbps` 是服务端发送带宽，`down_mbps` 是服务端接收带宽。两项均为 `0` 时，shuv2b 会通知服务端忽略客户端带宽申报，使用 BBR。
 
@@ -44,7 +101,19 @@ remote_configs:
 
 [Mieru](../inbounds/mieru.md) 从面板读取 TCP 或 UDP、MTU 和用户提示设置。客户端使用面板数字用户 ID 作为用户名，用户 UUID 作为密码。面板节点使用单个监听端口和默认流量模式。
 
-[AnyTLS](../inbounds/anytls.md) 从面板读取 TLS 证书、私钥和填充方案。订阅中的用户 UUID 用作密码。放行节点的 TCP 端口即可承载 TCP 和 UDP 流量。
+[NaïveProxy](../inbounds/naive.md) 使用 TLS，以面板数字用户 ID 为用户名、用户 UUID 为密码。证书可选 HTTP 申请、DNS 申请或[本机证书](#本机证书)。
+
+| 面板监听网络 | Oxrift 监听 | shuv2b 的 sing-box 订阅 |
+| --- | --- | --- |
+| TCP | HTTP/2 | HTTP/2 |
+| UDP | HTTP/3（QUIC） | HTTP/3 |
+| TCP + UDP | 同一端口号同时监听 HTTP/2 和 HTTP/3 | 默认 HTTP/2 |
+
+切换监听网络时，保留的监听和连接继续工作，关闭的监听会断开对应连接。新增监听端口被占用时，Oxrift 保留原有配置并在下次同步时重试。
+
+QUIC 拥塞控制支持 `bbr`（默认）、`cubic` 和 `reno`。这里的 UDP 指客户端与代理之间的 QUIC 连接，托管节点转发的是 TCP 请求。
+
+[AnyTLS](../inbounds/anytls.md) 选择 TCP，安全性可选 TLS 或 [REALITY](../security/reality.md)。REALITY 优先使用面板指定的目标，留空时使用 SNI 和面板指定的目标端口（默认 `443`）。两种方式都支持面板填充方案。订阅中的用户 UUID 用作密码。放行节点的 TCP 端口即可承载 TCP 和 UDP 流量。
 
 [VMess](../inbounds/vmess.md) 使用面板用户的 UUID，通过 VMess AEAD 认证。[Trojan](../inbounds/trojan.md) 使用订阅中的用户 UUID 作为密码。
 
@@ -82,6 +151,12 @@ routing:
 | `dns` | 可选，见下方[面板 DNS](#dns)。 |
 
 同一节点可以同时绑定原版 v2node 使用的 Xray 规则，两个后端各自拉取匹配的格式。无路由绑定时默认直连。策略刷新成功后用于新的转发连接，刷新失败时继续使用上一份有效策略。遇到 HTTP 409 时检查节点是否绑定了恰好一份 Oxrift 策略。
+
+### 按 SNI 分流
+
+面板支持下发 `oxrift_routing.routing.sniff` 时，可直接使用[按 SNI 拒绝访问](../sniff.md#按-sni-拒绝访问)的策略。设置 `only_missing_domain: false` 后，客户端已经提交域名的连接也会读取握手。
+
+每份策略只在当前节点生效。建议省略 `sniff.inbounds`。需要在同一策略中限定节点时，填写 `v2node/面板连接名/节点ID`，例如 `v2node/airport_a/12`，其中 `airport_a` 对应本机 `remote_configs` 下自定义的名称。
 
 ## Geo 路由
 

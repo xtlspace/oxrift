@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
     Config, Fingerprint, Inbound, Outbound, ProxyConfig, RemoteConfig, Routing, SecretReference,
-    SecretValue, Security, Selector, Transport,
+    SecretValue, Security, Selector, Transport, XboardMode,
 };
 
 pub fn load(path: &Path) -> Result<Config> {
@@ -18,6 +18,18 @@ pub fn load(path: &Path) -> Result<Config> {
         config.schema_version == 2,
         "unsupported schema_version in {}",
         path.display()
+    );
+    ensure!(
+        config.acme.http_01.listen.is_none() || config.acme.http_01.webroot.is_none(),
+        "acme.http_01 accepts either listen or webroot"
+    );
+    ensure!(
+        config
+            .acme
+            .http_01
+            .listen
+            .is_none_or(|address| address.port() != 0),
+        "acme.http_01.listen requires a fixed port"
     );
     if let Some(selection) = &config.system_proxy
         && selection.enabled
@@ -46,9 +58,9 @@ pub fn load(path: &Path) -> Result<Config> {
         }
     }
     for (name, remote) in &config.remote_configs {
-        match remote {
+        let field = format!("remote_configs.{name}");
+        let max_user_staleness = match remote {
             RemoteConfig::V2node(panel) => {
-                let field = format!("remote_configs.{name}");
                 let mut ids = HashSet::new();
                 ensure!(!panel.node_ids.is_empty(), "{field}.node_ids is empty");
                 for &id in &panel.node_ids {
@@ -57,10 +69,55 @@ pub fn load(path: &Path) -> Result<Config> {
                         "invalid or duplicate ID in {field}.node_ids"
                     );
                 }
-                if let Some(value) = &panel.max_user_staleness {
-                    parse_duration(value).with_context(|| format!("{field}.max_user_staleness"))?;
+                for key in panel.tls_certificates.keys() {
+                    ensure!(
+                        key.parse::<u64>()
+                            .is_ok_and(|id| ids.contains(&id) && id.to_string() == *key),
+                        "{field}.tls_certificates keys must be assigned node IDs"
+                    );
                 }
+                &panel.max_user_staleness
             }
+            RemoteConfig::Ppanel(panel) => {
+                let mut ids = HashSet::new();
+                ensure!(!panel.server_ids.is_empty(), "{field}.server_ids is empty");
+                for &id in &panel.server_ids {
+                    ensure!(
+                        id > 0 && id <= i64::MAX as u64 && ids.insert(id),
+                        "invalid or duplicate ID in {field}.server_ids"
+                    );
+                }
+                for key in panel.tls_certificates.keys() {
+                    let (server, listener) = key.split_once('/').with_context(|| {
+                        format!("{field}.tls_certificates keys require server_id/listener")
+                    })?;
+                    ensure!(
+                        server
+                            .parse::<u64>()
+                            .is_ok_and(|id| ids.contains(&id) && id.to_string() == server)
+                            && !listener.is_empty()
+                            && listener
+                                .bytes()
+                                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
+                        "invalid {field}.tls_certificates key {key:?}"
+                    );
+                }
+                &panel.max_user_staleness
+            }
+            RemoteConfig::Xbnode(XboardMode::Machine(panel)) => {
+                ensure!(panel.machine_id > 0, "{field}.machine_id must be positive");
+                for id in panel.tls_certificates.keys() {
+                    ensure!(
+                        id.parse::<u64>()
+                            .is_ok_and(|value| value > 0 && value.to_string() == *id),
+                        "{field}.tls_certificates keys must be positive node IDs"
+                    );
+                }
+                &panel.max_user_staleness
+            }
+        };
+        if let Some(value) = max_user_staleness {
+            parse_duration(value).with_context(|| format!("{field}.max_user_staleness"))?;
         }
     }
     Ok(config)
@@ -141,11 +198,18 @@ impl ProxyConfig {
             }
         }
         for (name, outbound) in &self.outbounds {
+            ensure!(
+                outbound.security.acme().is_none(),
+                "outbounds.{name}.security.acme applies to TLS inbounds"
+            );
             validate_layers(&outbound.transport, &outbound.security)
                 .with_context(|| format!("outbounds.{name}"))?;
         }
         if let Some(routing) = &self.routing {
             routing.validate_outbounds(&self.outbounds)?;
+            if let Some(sniff) = &routing.sniff {
+                sniff.validate_inbounds(&self.inbounds)?;
+            }
             for (index, rule) in routing.rules.iter().enumerate() {
                 validate_inbound_names(&rule.selector, &self.inbounds)
                     .with_context(|| format!("routing.rules[{index}].match"))?;
@@ -299,6 +363,19 @@ pub fn validate_inbound_layers(transport: &Transport, security: &Security) -> Re
         security.fingerprint() == Fingerprint::Rustls,
         "security.fingerprint applies to outbounds"
     );
+    if let Security::Tls {
+        acme: Some(acme),
+        certificate_file,
+        private_key,
+        ..
+    } = security
+    {
+        ensure!(
+            certificate_file.is_none() && private_key.is_none(),
+            "security.acme and TLS certificate files are mutually exclusive"
+        );
+        acme.normalized_domains()?;
+    }
     validate_layers(transport, security)
 }
 

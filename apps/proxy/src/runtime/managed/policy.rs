@@ -113,6 +113,10 @@ impl Geodata {
     }
 }
 
+pub(super) async fn validate(policy: RoutingPolicy) -> Result<()> {
+    compile(Some(policy), &Arc::default()).await.map(|_| ())
+}
+
 async fn compile(policy: Option<RoutingPolicy>, data: &Arc<GeoData>) -> Result<Arc<Router>> {
     let Some(policy) = policy else {
         return Ok(Arc::new(Router::direct(Default::default())));

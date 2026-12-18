@@ -87,7 +87,7 @@ pub(crate) struct Client {
     carrier: ClientCarrier,
     remote_nameserver: Option<Vec<IpAddr>>,
     resolver: NodeResolver,
-    session: Mutex<Option<Arc<Session>>>,
+    session: Mutex<crate::network::source::Cache<Arc<Session>>>,
 }
 
 struct Session {
@@ -234,14 +234,15 @@ impl Client {
             carrier,
             remote_nameserver: settings.remote_nameserver,
             resolver,
-            session: Mutex::new(None),
+            session: Mutex::new(crate::network::source::Cache::new()),
         })
     }
 
     async fn tunnel(&self) -> Result<Arc<Session>> {
+        let source = crate::network::source::current();
         let mut cached = self.session.lock().await;
         if let Some(session) = cached
-            .as_ref()
+            .get(&source)
             .filter(|session| !session.stack.closed.is_cancelled())
         {
             return Ok(session.clone());
@@ -290,7 +291,7 @@ impl Client {
         let stack = Stack::new(&assigned, false, MTU, MAX_FLOWS)?;
         start_client(&stack, wire);
         let session = Arc::new(Session { stack, assigned });
-        *cached = Some(session.clone());
+        cached.put(source, session.clone());
         Ok(session)
     }
 

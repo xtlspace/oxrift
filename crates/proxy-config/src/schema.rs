@@ -19,6 +19,8 @@ pub struct Config {
     pub config_files: BTreeMap<String, PathBuf>,
     pub system_proxy: Option<LocalIngress>,
     pub tun: Option<TunSelection>,
+    #[serde(default)]
+    pub acme: crate::AcmeSettings,
     #[serde(default, deserialize_with = "unique_map")]
     pub remote_configs: BTreeMap<String, RemoteConfig>,
     #[serde(default)]
@@ -52,6 +54,8 @@ pub struct TunSelection {
 #[serde(tag = "interface", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RemoteConfig {
     V2node(PanelBinding),
+    Xbnode(XboardMode),
+    Ppanel(PpanelBinding),
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -94,7 +98,45 @@ pub struct PanelBinding {
     pub url: String,
     pub token: SecretValue,
     pub node_ids: Vec<u64>,
+    pub trusted_proxies: Option<crate::TrustedProxies>,
+    #[serde(default, deserialize_with = "unique_map")]
+    pub tls_certificates: BTreeMap<String, PanelCertificateFiles>,
     pub max_user_staleness: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct XboardBinding {
+    pub url: String,
+    pub machine_id: u64,
+    pub token: SecretValue,
+    pub max_user_staleness: Option<String>,
+    #[serde(default, deserialize_with = "unique_map")]
+    pub tls_certificates: BTreeMap<String, PanelCertificateFiles>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum XboardMode {
+    Machine(XboardBinding),
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PpanelBinding {
+    pub url: String,
+    pub secret_key: SecretValue,
+    pub server_ids: Vec<u64>,
+    pub max_user_staleness: Option<String>,
+    #[serde(default, deserialize_with = "unique_map")]
+    pub tls_certificates: BTreeMap<String, PanelCertificateFiles>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PanelCertificateFiles {
+    pub certificate_file: PathBuf,
+    pub private_key_file: PathBuf,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -274,6 +316,8 @@ pub struct Outbound {
     /// Display name for graphical clients.
     pub name: Option<String>,
     pub protocol: Protocol,
+    #[serde(rename = "sendThrough")]
+    pub send_through: Option<crate::SendThrough>,
     pub server: Option<String>,
     pub port: Option<u16>,
     pub uuid: Option<SecretValue>,
@@ -372,6 +416,7 @@ pub enum Security {
     Tls {
         server_name: Option<String>,
         certificate_file: Option<PathBuf>,
+        acme: Option<crate::AcmeRequest>,
         ca_file: Option<PathBuf>,
         pinned_peer_cert_sha256: Option<crate::CertificatePin>,
         private_key: Option<SecretReference>,
@@ -394,6 +439,13 @@ pub enum Security {
 }
 
 impl Security {
+    pub fn acme(&self) -> Option<&crate::AcmeRequest> {
+        match self {
+            Self::Tls { acme, .. } => acme.as_ref(),
+            _ => None,
+        }
+    }
+
     pub fn fingerprint(&self) -> Fingerprint {
         match self {
             Self::None => Fingerprint::Rustls,
@@ -441,6 +493,7 @@ pub struct Routing {
     pub default_outbound: String,
     #[serde(default)]
     pub resolve_destination: bool,
+    pub sniff: Option<crate::Sniff>,
     #[serde(default)]
     pub rules: Vec<Rule>,
 }
@@ -453,9 +506,22 @@ pub struct Rule {
     pub outbound: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DomainSource {
+    #[default]
+    Auto,
+    Original,
+    Sniffed,
+    Sni,
+    HttpHost,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Selector {
+    #[serde(default)]
+    pub domain_source: DomainSource,
     #[serde(default)]
     pub domains: Vec<String>,
     #[serde(default)]
@@ -483,6 +549,8 @@ pub struct Selector {
     #[serde(default)]
     pub source_ports: Vec<PortSpec>,
     pub network: Option<String>,
+    #[serde(default)]
+    pub sniffed_protocols: Vec<crate::SniffProtocol>,
     #[serde(default)]
     pub inbounds: Vec<String>,
     #[serde(default)]

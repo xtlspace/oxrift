@@ -86,7 +86,7 @@ pub(super) struct Client {
     resolver: NodeResolver,
     config: quinn::ClientConfig,
     name: String,
-    carrier: Mutex<Option<Carrier>>,
+    carrier: Mutex<crate::network::source::Cache<Carrier>>,
 }
 
 impl Client {
@@ -95,7 +95,7 @@ impl Client {
             resolver,
             config,
             name,
-            carrier: Mutex::new(None),
+            carrier: Mutex::new(crate::network::source::Cache::new()),
         }
     }
 
@@ -104,9 +104,10 @@ impl Client {
         server: &str,
         port: u16,
     ) -> Result<h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>> {
+        let source = crate::network::source::current();
         let mut carrier = self.carrier.lock().await;
         if let Some(carrier) = carrier
-            .as_ref()
+            .get(&source)
             .filter(|value| value.connection.close_reason().is_none())
         {
             return Ok(carrier.sender.clone());
@@ -128,11 +129,14 @@ impl Client {
         tokio::spawn(async move {
             let _ = poll_fn(|cx| driver.poll_close(cx)).await;
         });
-        *carrier = Some(Carrier {
-            _endpoint: endpoint,
-            connection,
-            sender: sender.clone(),
-        });
+        carrier.put(
+            source,
+            Carrier {
+                _endpoint: endpoint,
+                connection,
+                sender: sender.clone(),
+            },
+        );
         Ok(sender)
     }
 

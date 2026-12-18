@@ -14,10 +14,11 @@ use proxy_core::{
     Stream,
     protocol::{
         Destination,
-        datagram::{DatagramBuffer, DatagramLink, receive_from},
+        datagram::{BURST_PACKETS, DatagramBuffer, receive_from, tune_receive_queue},
         socks5,
     },
     relay::Flow,
+    routing::{UdpPackets, UdpTunnel},
     users::Session,
 };
 use tokio::{
@@ -62,6 +63,7 @@ pub(super) async fn serve(
         listen = SocketAddr::new(listen.ip().to_canonical(), 0);
     }
     let socket = Arc::new(UdpSocket::bind(listen).await?);
+    tune_receive_queue(&socket);
     let association = NEXT_ASSOCIATION.fetch_add(1, Ordering::Relaxed);
     socks5::respond_at(&mut control, 0, socket.local_addr()?).await?;
     let shutdown = cancellation.child_token();
@@ -115,7 +117,7 @@ pub(super) async fn serve(
         let Ok(permit) = shared.permits.clone().try_acquire_owned() else {
             continue;
         };
-        let (send, receive) = mpsc::channel(4);
+        let (send, receive) = mpsc::channel(BURST_PACKETS);
         if send.try_send(packet).is_err() {
             continue;
         }
@@ -124,17 +126,22 @@ pub(super) async fn serve(
         let node = node.clone();
         let shutdown = shutdown.clone();
         let duration = shared.connect;
+        let budget = shared.budget.clone();
         let account = account.clone();
-        jobs.spawn(async move {
+        jobs.spawn(proxy_core::network::outbound::inherit_receiver(async move {
             let _permit = permit;
+            let (receive, found) = tokio::select! {
+                _ = shutdown.cancelled() => return,
+                packets = node.router.udp_packets(&node.name, &destination, receive, |p| &p.data, &budget) => packets,
+            };
             let link = tokio::select! {
                 _ = shutdown.cancelled() => return,
-                link = timeout(duration, node.router.udp_for_association(&node.name, peer, &destination, Some(association))) => link,
+                link = timeout(duration, node.router.udp_tunnel(&node.name, peer, &destination, found.as_ref(), Some(association))) => link,
             };
             if let Ok(Ok(link)) = link {
                 let _ = forward(server, peer, destination, link, receive, shutdown, account).await;
             }
-        });
+        }));
     }
     shutdown.cancel();
     while jobs.join_next().await.is_some() {}
@@ -145,8 +152,8 @@ async fn forward(
     socket: Arc<UdpSocket>,
     peer: SocketAddr,
     destination: Destination,
-    mut link: DatagramLink,
-    mut packets: mpsc::Receiver<Packet>,
+    mut link: UdpTunnel,
+    mut packets: UdpPackets<Packet>,
     shutdown: CancellationToken,
     account: Option<Arc<Session>>,
 ) -> Result<()> {

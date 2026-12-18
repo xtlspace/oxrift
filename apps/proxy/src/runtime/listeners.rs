@@ -4,6 +4,7 @@ use anyhow::Result;
 
 use proxy_core::transport::Incoming;
 use tokio::{
+    io::AsyncWriteExt,
     net::{TcpListener, UdpSocket},
     sync::watch,
     task::JoinSet,
@@ -234,15 +235,27 @@ async fn serve_tcp(
                         carriers.spawn(async move {
                             let node = states.borrow().clone();
                             let Some(ingress) = &node.ingress else { return; };
-                            let local = (node.protocol == proxy_config::Protocol::Socks5)
+                            let local = (node.protocol == proxy_config::Protocol::Socks5 || node.router.needs_origin())
                                 .then(|| socket.local_addr().ok())
                                 .flatten();
-                            let accepted = timeout(shared.handshake, ingress.accept(socket, shared.handshake)).await;
+                            let mut peer = peer;
+                            let accepted = timeout(shared.handshake, ingress.accept(socket, shared.handshake, &mut peer)).await;
+                            let origin = node.tproxy.as_ref().map(|(listen, _)| listen.ip())
+                                .or_else(|| local.map(|address| address.ip()));
+                            proxy_core::network::outbound::received_on(origin, async {
                             match accepted {
                                 Ok(Ok(Incoming::One(stream))) if node.mieru.is_some() => {
                                     let _carrier = carrier;
                                     if let Err(error) = super::mieru::serve(node, states, shared, stream, peer, cancellation, handshake).await {
                                         log::debug!("Mieru carrier from {peer}: {error:#}");
+                                    }
+                                }
+                                Ok(Ok(Incoming::One(stream))) if node.naive.is_some() => {
+                                    let _carrier = carrier;
+                                    let server = node.naive.as_ref().expect("checked Naive listener");
+                                    let forward = super::naive::forward(states, &shared, cancellation);
+                                    if let Err(error) = server.h2(stream, forward, peer, move || drop(handshake)).await {
+                                        log::debug!("Naive HTTP/2 from {peer}: {error:#}");
                                     }
                                 }
                                 Ok(Ok(Incoming::One(stream))) if node.anytls.is_some() => {
@@ -256,11 +269,14 @@ async fn serve_tcp(
                                         log::debug!("connection from {peer}: {error:#}");
                                     }
                                 }
-                                Ok(Ok(Incoming::Fallback(mut stream, target, reason))) => {
+                                Ok(Ok(Incoming::Fallback(mut stream, target, reason, header))) => {
                                     drop(handshake);
                                     let _carrier = carrier;
                                     log::debug!("REALITY fallback from {peer}: {reason:#}");
                                     if let Ok(Ok(mut remote)) = timeout(shared.connect, proxy_core::network::outbound::tcp_authority(&target)).await {
+                                        if !header.is_empty() && !matches!(timeout(shared.handshake, remote.write_all(&header)).await, Ok(Ok(()))) {
+                                            return;
+                                        }
                                         tokio::select! {
                                             _ = cancellation.cancelled() => {}
                                             _ = proxy_core::relay::relay(&mut *stream, &mut remote, &shared.budget, shared.idle, None, |_, _| {}) => {}
@@ -289,10 +305,12 @@ async fn serve_tcp(
                                                 let Some(stream) = stream else { break; };
                                                 let Ok(permit) = shared.permits.clone().try_acquire_owned() else { continue; };
                                                 let node = states.borrow().clone();
+                                                let peer = node.ingress.as_ref().map_or(peer, |i| i.client_addr(peer, &stream.headers));
+                                                drop(stream.headers);
                                                 let shared = shared.clone();
                                                 let cancellation = cancellation.clone();
                                                 let authenticated = authenticated.clone();
-                                                tasks.spawn(async move {
+                                                tasks.spawn(proxy_core::network::outbound::inherit_receiver(async move {
                                                     let on_auth = move || {
                                                         authenticated.cancel();
                                                         if let Some(authenticate) = stream.authenticate {
@@ -302,7 +320,7 @@ async fn serve_tcp(
                                                     if let Err(error) = connection(node, shared, stream.stream, Peer { remote: peer, local }, cancellation, permit, on_auth).await {
                                                         log::debug!("connection from {peer}: {error:#}");
                                                     }
-                                                });
+                                                }));
                                             }
                                         }
                                     }
@@ -310,6 +328,7 @@ async fn serve_tcp(
                                 Ok(Err(error)) => log::debug!("transport from {peer}: {error:#}"),
                                 Err(_) => log::debug!("transport handshake timeout from {peer}"),
                             }
+                            }).await;
                         });
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}

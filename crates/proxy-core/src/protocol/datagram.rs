@@ -10,6 +10,25 @@ use crate::{
     protocol::{Destination, mieru, quic, shadowsocks, socks5, trojan, uot, xudp},
 };
 
+// Tokio allocates channel slots in blocks as packets arrive. Each queued
+// packet also holds its own permit from the shared relay budget.
+pub const BURST_PACKETS: usize = 128;
+
+pub fn tune_receive_queue(socket: &UdpSocket) {
+    // Linux accounts receive queue space in kernel bytes, including packet
+    // metadata. Request headroom for listeners and busy direct routes only.
+    #[cfg(target_os = "linux")]
+    {
+        let socket = socket2::SockRef::from(socket);
+        let bytes = BURST_PACKETS * 8192;
+        if socket.recv_buffer_size().is_ok_and(|n| n < bytes) {
+            let _ = socket.set_recv_buffer_size(bytes / 2);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = socket;
+}
+
 pub enum DatagramLink {
     Direct(UdpSocket),
     Socks5(Box<socks5::Datagrams>),

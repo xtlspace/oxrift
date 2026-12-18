@@ -9,6 +9,7 @@ use std::{
 pub(super) use udp::{listen as listen_udp, serve as serve_udp};
 
 use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
 use proxy_core::{
     Stream,
     network::outbound,
@@ -17,6 +18,7 @@ use proxy_core::{
 };
 use socket2::{Domain, SockRef, Socket, Type};
 use tokio::{
+    io::AsyncWriteExt,
     net::{TcpListener, TcpStream},
     time::timeout,
 };
@@ -90,14 +92,41 @@ pub(super) async fn tcp(
         host: Host::Ip(original.ip()),
         port: original.port(),
     };
+    let (prefix, sniffed) =
+        if let Some(sniffer) = node.router.sniffer(&node.name, &destination, original.ip()) {
+            tokio::select! {
+                _ = cancellation.cancelled() => return Ok(()),
+                result = sniffer.tcp(&mut *stream, destination.port, &shared.budget) => result,
+            }
+        } else {
+            (Bytes::new(), None)
+        };
     let mut remote = timeout(
         shared.connect,
-        node.router.connect(&node.name, peer, &destination),
+        node.router
+            .connect_sniffed(&node.name, peer, &destination, None, sniffed.as_ref()),
     )
     .await??;
+    let forward = async {
+        // Drain the charged prefix before the relay acquires its own buffers.
+        if !prefix.is_empty() {
+            timeout(shared.idle, remote.write_all(&prefix)).await??;
+        }
+        drop(prefix);
+        relay::relay_streams(
+            &mut *stream,
+            &mut *remote,
+            &shared.budget,
+            shared.idle,
+            None,
+            |_, _| {},
+        )
+        .await?;
+        Ok::<_, anyhow::Error>(())
+    };
     tokio::select! {
         _ = cancellation.cancelled() => {},
-        result = relay::relay_streams(&mut *stream, &mut *remote, &shared.budget, shared.idle, None, |_, _| {}) => result?,
+        result = forward => result?,
     }
     Ok(())
 }

@@ -11,7 +11,7 @@ use crate::{
         mieru, snell, trojan, uot,
     },
     relay::{BufferBudget, Flow},
-    routing::Router,
+    routing::{Router, UdpTunnel},
     users::Session,
 };
 use anyhow::Result;
@@ -145,10 +145,16 @@ pub async fn forward(
             if peers.len() >= 64 {
                 continue;
             }
-            let Ok(connection) = context.permits.clone().try_acquire_owned() else {
-                continue;
+            // A fixed length-prefixed tunnel already owns its connection slot.
+            let connection = if matches!(framing, Framing::Uot(Some(_))) {
+                None
+            } else {
+                let Ok(slot) = context.permits.clone().try_acquire_owned() else {
+                    continue;
+                };
+                Some(slot)
             };
-            let (packets, mut queue) = mpsc::channel::<Packet>(4);
+            let (packets, queue) = mpsc::channel::<Packet>(8);
             packets
                 .send(Packet {
                     data,
@@ -168,19 +174,21 @@ pub async fn forward(
             let peer = context.peer;
             jobs.spawn(async move {
                 let _connection = connection;
+                let (mut queue,found)=router.udp_packets(&inbound,&target,queue,|p|&p.data,&budget).await;
                 let mut link = match prepared.take() {
-                    Some(link) => link,
-                    None => timeout(connect, router.udp(&inbound, peer, &target)).await??,
+                    Some(link) => UdpTunnel::new(link,None),
+                    None => timeout(connect, router.udp_tunnel(&inbound, peer, &target,found.as_ref(),None)).await??,
                 };
                 loop {
                     tokio::select! {
                         _ = send.closed() => return Ok::<(), anyhow::Error>(()),
                         packet = queue.recv() => {
                             let Some(packet) = packet else { return Ok(()); };
-                            link.send(&target, &packet.data).await?;
-                            if let Some(account) = &account {
-                                account.count(Flow::Upload, packet.data.len());
-                            }
+                            queue.send_ready(packet, &mut link, &target, |p| &p.data, |size| {
+                                if let Some(account) = &account {
+                                    account.count(Flow::Upload, size);
+                                }
+                            }).await?;
                         }
                         data = timeout(idle, link.receive_from()) => {
                             let (data, source) = data??;
