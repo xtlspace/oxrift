@@ -208,13 +208,15 @@ impl Ingress {
         socket.set_nodelay(true)?;
         let mut destination = None;
         if self.forwarding.accept_proxy {
-            ensure!(
-                self.forwarding.trusted.contains(peer.ip()),
-                "untrusted PROXY sender"
-            );
-            if let Some((src, dst)) = proxy_protocol::read(&mut socket).await? {
-                *peer = src;
-                destination = Some(dst);
+            match proxy_protocol::read(&mut socket).await? {
+                proxy_protocol::ProxyHeader::Absent | proxy_protocol::ProxyHeader::Local => {}
+                proxy_protocol::ProxyHeader::Address {
+                    source,
+                    destination: dst,
+                } => {
+                    *peer = source;
+                    destination = Some(dst);
+                }
             }
         }
         if self.forwarding.xver != 0 && destination.is_none() {

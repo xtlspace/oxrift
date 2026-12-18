@@ -1,11 +1,12 @@
 name: Build and release
 
 on:
-  push:
-    branches: [main]
-    tags: ['v[0-9]+.[0-9]+.[0-9]+']
-  pull_request:
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version number in x.y.z format (for example 0.0.5)'
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -51,11 +52,41 @@ jobs:
       TARGET: ${{ matrix.target }}
       BINARY: ${{ matrix.binary }}
       ASSET: ${{ matrix.asset }}
+      VERSION: ${{ inputs.version }}
 
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Validate version
+        run: |
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid version '$VERSION': expected x.y.z" >&2
+            exit 1
+          fi
+      - name: Set build version
+        run: |
+          sed -i 's/\r$//' Cargo.toml Cargo.lock
+          awk -v version="$VERSION" '
+            /^\[workspace\.package\]$/ { section = 1 }
+            section && /^version = "/ {
+              print "version = \"" version "\""
+              section = 0
+              next
+            }
+            { print }
+          ' Cargo.toml > Cargo.toml.tmp && mv Cargo.toml.tmp Cargo.toml
+          for crate in oxrift proxy-core proxy-config panel-adapters; do
+            awk -v name="$crate" -v version="$VERSION" '
+              $0 == "name = \"" name "\"" { matched = 1 }
+              matched && /^version = "/ {
+                print "version = \"" version "\""
+                matched = 0
+                next
+              }
+              { print }
+            ' Cargo.lock > Cargo.lock.tmp && mv Cargo.lock.tmp Cargo.lock
+          done
       - name: Set up Rust
         run: rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET"
       - name: Install musl toolchain
@@ -70,8 +101,8 @@ jobs:
           binary="target/$TARGET/release/$BINARY"
           version=$("$binary" --version)
           echo "$version"
-          if [[ "$GITHUB_REF_TYPE" == tag && "$version" != "oxrift ${GITHUB_REF_NAME#v}" ]]; then
-            echo "Release tag $GITHUB_REF_NAME does not match binary version $version" >&2
+          if [[ "$version" != "oxrift $VERSION" ]]; then
+            echo "Binary version '$version' does not match requested version '$VERSION'" >&2
             exit 1
           fi
           printf 'schema_version: 2\n' > smoke.yaml
@@ -154,14 +185,14 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: github.event_name == 'workflow_dispatch'
     needs: [build, licenses]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
-      TAG: ${{ github.ref_name }}
+      TAG: v${{ inputs.version }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -180,6 +211,11 @@ jobs:
               exit 0
             fi
           else
+            if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
+              gh api "repos/$GITHUB_REPOSITORY/git/refs" \
+                -f ref="refs/tags/$TAG" \
+                -f sha="$GITHUB_SHA"
+            fi
             gh release create "$TAG" --verify-tag --draft --title "Oxrift $TAG" --generate-notes
           fi
           gh release upload "$TAG" dist/* --clobber

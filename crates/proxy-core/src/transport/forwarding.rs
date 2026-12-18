@@ -21,10 +21,6 @@ impl Forwarding {
     ) -> Result<Self> {
         ensure!(xver <= 2, "tls_settings.xver must be 0, 1 or 2");
         ensure!(
-            !accept_proxy || !trusted.is_empty(),
-            "acceptProxyProtocol requires trusted_proxies"
-        );
-        ensure!(
             headers.len() <= 32,
             "too many trusted_x_forwarded_for headers"
         );
@@ -96,4 +92,14 @@ fn address(value: &str) -> Option<IpAddr> {
         .ok()
         .or_else(|| value.parse::<SocketAddr>().ok().map(|addr| addr.ip()))
         .map(|ip| ip.to_canonical())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accept_proxy_does_not_require_trusted_proxies() {
+        assert!(Forwarding::new(TrustedProxies::default(), true, 0, Vec::new()).is_ok());
+    }
 }

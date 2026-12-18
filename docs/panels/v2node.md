@@ -58,12 +58,12 @@ remote_configs:
 
 ## 真实 IP
 
-有 CDN 或反向代理时，在面板为节点填写可信代理的出口 IP 或 CIDR。面板尚未提供这个字段时，可在 `oxrift.yaml` 的面板连接中填写 `trusted_proxies`。本地列表会替换面板列表，填 `[]` 表示不信任任何代理。最多 512 项，支持 IPv4 和 IPv6，不接受 `/0`。
+有 CDN 或反向代理时，在面板为节点填写可信代理的出口 IP 或 CIDR。面板尚未提供这个字段时，可在 `oxrift.yaml` 的面板连接中填写 `trusted_proxies`。本地列表会替换面板列表，填 `[]` 表示不信任任何代理。最多 512 项，支持 IPv4 和 IPv6，不接受 `/0`。`trusted_proxies` 用于校验 HTTP 来源地址头，不限制 PROXY Protocol v2。
 
 | 面板设置 | 作用 |
 | --- | --- |
 | `trusted_x_forwarded_for` | 按填写顺序读取来源地址请求头，例如 `CF-Connecting-IP`、`X-Real-IP` 或 `X-Forwarded-For`。 |
-| `network_settings.acceptProxyProtocol` | TCP 监听在握手前接收 PROXY Protocol v1 或 v2。启用后必须指定可信代理，直连客户端无法使用该端口。 |
+| `network_settings.acceptProxyProtocol` | TCP 监听在握手前兼容接收 PROXY Protocol v2，不需要配置可信代理。存在协议头时采用头内来源和目标地址；不带头时按直连客户端处理，也不支持 PROXY Protocol v1。任何能连接该端口的客户端都可以通过 v2 头声明来源地址。 |
 | `tls_settings.xver` | REALITY 回落到目标服务器时发送 PROXY Protocol。默认 `0` 不发送，`1` 和 `2` 对应协议版本。仅在目标服务器配置了相同协议时开启。 |
 
 WebSocket、HTTPUpgrade、HTTP/2、gRPC 和 XHTTP 支持从请求头获取地址。只填写上游代理会正确设置的头。单地址头应由反向代理覆盖。多级代理使用 `X-Forwarded-For` 时，从右向左跳过可信地址。没有可信代理时忽略转发头。
