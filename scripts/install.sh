@@ -84,7 +84,7 @@ if [[ -z $version ]]; then
     latest=$(curl -fsSL --retry 3 -o /dev/null -w '%{url_effective}' "$repository/releases/latest")
     version=${latest##*/}
 fi
-[[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail '版本格式应为 v0.0.1。'
+[[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] || fail '版本格式应为 v0.0.1 或 v0.0.1-aaa。'
 release_url="$repository/releases/download/$version"
 
 work_dir=$(mktemp -d)
